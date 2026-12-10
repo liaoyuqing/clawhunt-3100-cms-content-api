@@ -84,7 +84,7 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：`79 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
+   预期：`81 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
 
