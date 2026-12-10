@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from app.preview import sign_preview_token
@@ -69,6 +71,37 @@ def test_preview_token_ttl_inside_closed_interval_is_accepted(client, ttl):
     assert body["ttl_seconds"] == ttl
     assert body["expires_at"] > body["issued_at"]
     assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
+
+
+def test_preview_token_default_ttl_is_thirty_minutes(client):
+    """不传 ttl_seconds 时默认 1800 秒（30 分钟整），签发后的 exp - iat 恰好 1800 秒。"""
+    page = S.create_page(client)
+    issued = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={},
+        headers=S.auth(S.ADMIN),
+    )
+    assert issued.status_code == 200
+    body = issued.json()
+    assert body["ttl_seconds"] == 1800
+    issued_at = datetime.fromisoformat(body["issued_at"])
+    expires_at = datetime.fromisoformat(body["expires_at"])
+    assert (expires_at - issued_at).total_seconds() == 1800
+
+
+def test_preview_token_ttl_1800_exp_minus_iat_is_exactly_1800(client):
+    """显式请求 1800 秒：exp - iat 必须恰好 1800 秒，作为「30 分钟硬结论」的直接断言。"""
+    page = S.create_page(client)
+    issued = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": 1800},
+        headers=S.auth(S.ADMIN),
+    )
+    assert issued.status_code == 200
+    body = issued.json()
+    issued_at = datetime.fromisoformat(body["issued_at"])
+    expires_at = datetime.fromisoformat(body["expires_at"])
+    assert (expires_at - issued_at).total_seconds() == 1800
 
 
 def test_preview_token_ttl_just_over_thirty_minutes_is_rejected(client):

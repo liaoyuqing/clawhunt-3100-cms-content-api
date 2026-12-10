@@ -1,12 +1,21 @@
 """端到端冒烟：真实 uvicorn + 真实 PostgreSQL + 本地 webhook 接收器。
 
-必填环境变量：
-  DATABASE_URL            可写 PostgreSQL 16 连接串（脚本自建一次性 schema）
-  SITE_PREVIEW_SECRET     预览令牌签名密钥
-  SITE_REVALIDATE_SECRET  webhook 签名密钥
+脚本自带前置与清理，一条命令即可复现：
+  1. 在 DATABASE_URL 指向的实例上建一次性 schema（默认随机名，可用 SMOKE_SCHEMA 指定）；
+  2. 对该 schema 执行 alembic upgrade head 建表（等价于 alembic upgrade head）；
+  3. 用 SMOKE_HOST 的回环地址起 uvicorn（等价于 python -m uvicorn app.main:app），
+     另起一个进程内 webhook 接收器并把它注入 SITE_REVALIDATE_URL；
+  4. 依次跑 14 项断言，全部通过打印 SMOKE RESULT: PASS；
+  5. 结束后 DROP SCHEMA ... CASCADE，不碰默认 schema。
+
+必填环境变量（只给键名，值由运行时注入）：
+  DATABASE_URL            可写 PostgreSQL 16 连接串
+  SITE_PREVIEW_SECRET     预览令牌签名密钥（至少 16 位）
+  SITE_REVALIDATE_SECRET  webhook 请求体签名密钥（至少 16 位）
 可选环境变量：
   SMOKE_SCHEMA            一次性 schema 名（默认随机）
   SMOKE_HOST              服务监听与访问的主机（默认 IPv6 回环地址）
+退出码：0 = 全部通过；1 = 有断言失败；2 = 环境变量缺失或服务未能启动。
 """
 
 from __future__ import annotations

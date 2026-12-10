@@ -26,8 +26,8 @@ app/
   revalidate.py         webhook 客户端与签名
   security.py           员工身份与内容权限
 migrations/             Alembic 迁移
-scripts/export_openapi.py  导出 OpenAPI 文档
-scripts/smoke_http.py      端到端冒烟（真实 HTTP + 真实数据库）
+scripts/export_openapi.py  导出 OpenAPI 文档到 docs/api/openapi.json
+scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，14 项断言
 tests/                 pytest 套件（自建一次性 schema）
 ```
 
@@ -38,7 +38,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800，取值 1–1800 秒 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800（30 分钟整），取值闭区间 [1, 1800] 秒 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -70,6 +70,23 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
 以及 `(site_id, slug)` 与 `(page_id, position)` 两个部分唯一索引（软删行不参与唯一约束）。
 
 `DB_SCHEMA` 可把五张表建在独立 schema 里，便于多环境隔离；`alembic_version` 也落在同一 schema。
+
+## 复现步骤（从零到全绿，每步含预期输出）
+
+在仓库根目录按顺序执行；激活命令 POSIX 用 `. .venv/bin/activate`、PowerShell 用 `.venv\Scripts\Activate.ps1`，
+不激活则每条命令前加 `.venv/bin/python`（POSIX）或 `.venv\Scripts\python.exe`（PowerShell）。
+
+1. 安装依赖：`python -m pip install -r requirements-dev.txt`
+   预期：`Successfully installed ...`，退出码 0。
+2. 设置测试库连接串（一次性 schema 由测试自己建）：
+   POSIX `export TEST_DATABASE_URL=...`，PowerShell `$env:TEST_DATABASE_URL = "..."`。
+3. 建表：`alembic upgrade head`
+   预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
+   再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
+4. 跑测试：`python -m pytest -q`
+   预期：`79 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
+5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
+   预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
 
 ## 接口
 
@@ -126,7 +143,10 @@ draft/published --archive--> archived   （published 归档时一并下线）
 签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是无歧义的闭区间 **[1, 1800] 秒（含两端）**：
 
 - **1800 秒 = 30 分钟整，允许**；**1799 秒允许**；**1801 秒（超过 30 分钟 1 秒）拒绝**，返回
-  `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
+  `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。默认值就是 1800，签发后
+  `expires_at - issued_at` 恒等于 1800 秒，可在响应里直接核对。
+- 业务理由：预览给未登录的评审/运营看未发布草稿，够一轮评审即可，所以默认 30 分钟整并在到期即失效；
+  下界 1 秒用于短时演示与「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
 - 请求体可带 `ttl_seconds`，缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
   `minimum: 1`、`maximum: 1800`。
 - 有效期不是 [1, 1800] 内的整数秒（0、负数、小数、字符串、布尔）：`422 PREVIEW_TTL_INVALID`，
@@ -200,6 +220,10 @@ python -m pytest -q
 
 ## 端到端冒烟
 
+前置：一个可写的 PostgreSQL 16 实例、Python 依赖已装（`requirements-dev.txt`）。脚本自己完成
+`alembic upgrade head`（对一次性 schema）、起 uvicorn、起本地 webhook 接收器、跑完 14 项断言后清理 schema，
+所以不需要预先 `python -m uvicorn app.main:app`，也不占用任何固定端口。
+
 ```bash
 # POSIX
 export DATABASE_URL=postgresql+psycopg://...
@@ -214,3 +238,6 @@ python scripts/smoke_http.py
 
 脚本拉起真实 uvicorn 与一个本地 webhook 接收器，走完建素材、建页面、存区块、提交、发布、
 预览、回滚、再发布，逐项打印 `PASS/FAIL`，最后清理一次性 schema。
+
+预期输出（节选）：`[PASS] 草稿直接审核通过被拒（409）  HTTP 409 INVALID_STATE`、`[PASS] 回滚生成新草稿且线上不变  draft_version=5 live_version=4`、
+`SMOKE RESULT: PASS`；退出码 0（有断言失败为 1，环境变量缺失或服务起不来为 2）。
