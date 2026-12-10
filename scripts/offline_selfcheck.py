@@ -4,7 +4,8 @@
 退出码：0 = 全部通过；1 = 有断言失败。
 覆盖：预览令牌 签发→校验 往返（过期 / 篡改 / 超长 / iat 与 exp 同步向上取整）、ttl 边界解析、
       revalidate 请求体 JSON 与 sha256= 签名头（httpx.MockTransport，进程内）、
-      工作流纯策略（app/policy.py：状态机 / 乐观锁 / 回滚目标 / 跨组织 / 权限矩阵 / 令牌窗口）。
+      工作流纯策略（app/policy.py：状态机 / 乐观锁 / 回滚目标 / 跨组织 / 权限矩阵 / 令牌窗口 / 两类 409 的
+      conflict_type 与判定顺序）。
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from app.preview import (  # noqa: E402
     verify_preview_token,
 )
 from app.policy import PolicyError, check_org, check_preview_window, check_rollback_target, check_transition  # noqa: E402
-from app.policy import check_version, next_status, permissions_for, publish_versions  # noqa: E402
+from app.policy import check_version, enforce, next_status, permissions_for, publish_versions  # noqa: E402
 from app.revalidate import RevalidateClient, page_public_path  # noqa: E402
 
 # 自检用的固定口令串，仅离线演示、不接任何服务
@@ -273,6 +274,23 @@ def workflow_preview_window():
             raise AssertionError(f"ttl={ttl} 未被拒绝")
 
 
+def workflow_conflict_type():
+    """两类 409 靠 conflict_type 区分，且先版本后状态：版本不符时不暴露状态冲突。"""
+    admin = permissions_for(["site.admin"])
+    try:
+        enforce("approve", "draft", current_version=7, expected_version=6, permissions=admin)
+    except PolicyError as exc:
+        assert (exc.code, exc.as_detail()["conflict_type"]) == ("VERSION_CONFLICT", "version")
+    else:
+        raise AssertionError("陈旧版本未被拒绝")
+    try:
+        enforce("approve", "draft", current_version=7, expected_version=7, permissions=admin)
+    except PolicyError as exc:
+        assert (exc.code, exc.as_detail()["conflict_type"]) == ("INVALID_STATE", "state")
+    else:
+        raise AssertionError("draft 直接审核通过未被拒绝")
+
+
 def main() -> int:
     checks = [
         ("preview token sign -> verify roundtrip (exp-iat=1800)", roundtrip),
@@ -286,6 +304,7 @@ def main() -> int:
         ("workflow policy: draft -> in_review -> published -> rollback", workflow_transitions),
         ("workflow policy: illegal transitions -> 409 INVALID_STATE", workflow_illegal_transition),
         ("workflow policy: stale version -> 409 VERSION_CONFLICT", workflow_optimistic_lock),
+        ("workflow policy: 409 conflict_type version vs state, version first", workflow_conflict_type),
         ("workflow policy: rollback to unpublished -> 404 REVISION_NOT_FOUND", workflow_rollback_target),
         ("workflow policy: cross-org page -> 404 PAGE_NOT_FOUND", workflow_cross_org),
         ("workflow policy: editor cannot publish, publisher cannot submit", workflow_permissions),

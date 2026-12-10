@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..errors import api_error
 from ..models import SiteMedia, SitePage, SitePageBlock
-from ..policy import PolicyError, check_transition, check_version
+from ..policy import CONFLICT_STATE, PolicyError, check_transition, check_version
 from ..schemas import BlocksPut, MediaCreate, PageCreate, PageUpdate, media_refs_from_payload, media_refs_of_block
 from ..security import StaffPrincipal
 
@@ -40,12 +40,12 @@ def guard_version(page: SitePage, expected: int) -> None:
 
 
 def guard_draft(page: SitePage, action: str) -> None:
-    """改内容只在草稿态：状态机同一套规则（policy.check_transition），只把提示语换成具体动作名。"""
+    """改内容只在草稿态：状态机同一套规则（policy.check_transition），提示语换成具体动作名，conflict_type 与其它 409 一致。"""
     try:
         check_transition("submit", page.status)
     except PolicyError as exc:
         raise api_error(409, exc.code, f"{action} 只允许 draft 状态，当前为 {page.status}",
-                        current_status=page.status) from exc
+                        conflict_type=CONFLICT_STATE, current_status=page.status) from exc
 
 
 def load_blocks(session: Session, page_id: uuid.UUID) -> list[SitePageBlock]:

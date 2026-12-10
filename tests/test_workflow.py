@@ -119,8 +119,56 @@ def test_edit_published_page_requires_rollback(client):
 
 
 def test_version_conflict_is_reported_before_state_conflict(client):
-    """AC4 与 AC1 叠加时：先报版本冲突，避免旧客户端误判状态。"""
+    """同一请求同时撞上两类 409（draft 直接 approve + 陈旧 version）时只报版本冲突。"""
     page = S.create_page(client)
-    response = S.transition(client, page, "approve", token=S.PUBLISHER, version=page["version"] + 5)
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == "VERSION_CONFLICT"
+    stale = S.transition(client, page, "approve", token=S.PUBLISHER, version=page["version"] + 5)
+    fresh = S.transition(client, page, "approve", token=S.PUBLISHER, version=page["version"])
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "VERSION_CONFLICT"
+    assert stale.json()["detail"]["conflict_type"] == "version"
+    assert fresh.status_code == 409
+    assert fresh.json()["detail"]["code"] == "INVALID_STATE"
+    assert fresh.json()["detail"]["conflict_type"] == "state"
+    assert stale.json()["detail"]["conflict_type"] != fresh.json()["detail"]["conflict_type"]
+
+
+def test_conflict_type_separates_version_and_state_conflicts(client):
+    """两类 409 的响应体只有 conflict_type/code 不同：version 带 current/expected_version，state 带 current_status。"""
+    page = S.create_page(client)
+    stale = S.transition(client, page, "approve", token=S.PUBLISHER, version=page["version"] + 7).json()["detail"]
+    state = S.transition(client, page, "approve", token=S.PUBLISHER, version=page["version"]).json()["detail"]
+    assert stale["conflict_type"] == "version" and stale["code"] == "VERSION_CONFLICT"
+    assert (stale["current_version"], stale["expected_version"]) == (page["version"], page["version"] + 7)
+    assert "current_status" not in stale
+    assert state["conflict_type"] == "state" and state["code"] == "INVALID_STATE"
+    assert state["current_status"] == "draft" and "current_version" not in state
+
+
+def test_stale_version_wins_over_published_state(client):
+    """版本判定在状态判定之前：已发布页带陈旧 version 改标题，报的是 version 而不是 state。"""
+    page = S.create_page(client)
+    page = S.approve_page(client, S.submit_page(client, page))["page"]
+    stale = client.put(
+        f"/api/site-admin/pages/{page['id']}",
+        json={"version": page["version"] + 3, "title": "陈旧版本"},
+        headers=S.auth(),
+    ).json()["detail"]
+    state = client.put(
+        f"/api/site-admin/pages/{page['id']}",
+        json={"version": page["version"], "title": "当前版本"},
+        headers=S.auth(),
+    ).json()["detail"]
+    assert stale["code"] == "VERSION_CONFLICT" and stale["conflict_type"] == "version"
+    assert state["code"] == "INVALID_STATE" and state["conflict_type"] == "state"
+
+
+def test_rollback_conflict_carries_conflict_type(client):
+    """回滚也是先版本后状态：陈旧 version → version 冲突；版本正确时回滚本身合法（200 生成新草稿）。"""
+    page = S.create_page(client)
+    page = S.approve_page(client, S.submit_page(client, page))["page"]
+    url = f"/api/site-admin/pages/{page['id']}/rollback/{page['version']}"
+    stale = client.post(url, json={"version": page["version"] + 9}, headers=S.auth()).json()["detail"]
+    current = client.post(url, json={"version": page["version"]}, headers=S.auth())
+    assert stale["conflict_type"] == "version" and stale["code"] == "VERSION_CONFLICT"
+    assert stale["current_version"] == page["version"]
+    assert current.status_code == 200 and current.json()["status"] == "draft"

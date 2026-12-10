@@ -28,6 +28,7 @@ def test_illegal_transition_is_rejected(action, status):
         policy.check_transition(action, status)
     assert excinfo.value.status_code == 409
     assert excinfo.value.code == "INVALID_STATE"
+    assert excinfo.value.as_detail()["conflict_type"] == "state"
 
 
 @pytest.mark.parametrize(
@@ -64,6 +65,7 @@ def test_stale_version_conflicts_with_409():
     assert excinfo.value.as_detail() == {
         "code": "VERSION_CONFLICT",
         "message": excinfo.value.message,
+        "conflict_type": "version",
         "current_version": 7,
         "expected_version": 6,
     }
@@ -153,3 +155,44 @@ def test_preview_window_below_one_second_or_not_a_number_is_rejected(ttl):
     with pytest.raises(PolicyError) as excinfo:
         policy.check_preview_window(ttl)
     assert excinfo.value.code == "PREVIEW_TTL_INVALID"
+
+# ---------- 两类 409 的判定顺序（离线锁死） ----------
+
+ALL = policy.permissions_for(["site.admin"])
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_version", "code", "conflict_type"),
+    [
+        ("draft", 7, "INVALID_STATE", "state"),
+        ("published", 7, "INVALID_STATE", "state"),
+        ("draft", 6, "VERSION_CONFLICT", "version"),
+        ("in_review", 6, "VERSION_CONFLICT", "version"),
+    ],
+)
+def test_enforce_reports_version_before_state(status, expected_version, code, conflict_type):
+    with pytest.raises(PolicyError) as excinfo:
+        policy.enforce("approve", status, current_version=7, expected_version=expected_version, permissions=ALL)
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == code
+    assert excinfo.value.as_detail()["conflict_type"] == conflict_type
+
+
+def test_enforce_checks_permission_first():
+    with pytest.raises(PolicyError) as excinfo:
+        policy.enforce("approve", "draft", current_version=7, expected_version=3, permissions=policy.permissions_for(["site.editor"]))
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.code == "PERMISSION_DENIED"
+
+
+def test_enforce_passes_when_everything_matches():
+    assert policy.enforce("approve", "in_review", current_version=7, expected_version=7, permissions=ALL) is None
+
+
+def test_conflict_type_is_not_shared_between_the_two_codes():
+    with pytest.raises(PolicyError) as version_exc:
+        policy.check_version(current=7, expected=6)
+    with pytest.raises(PolicyError) as state_exc:
+        policy.check_transition("approve", "draft")
+    assert version_exc.value.as_detail()["conflict_type"] == policy.CONFLICT_VERSION
+    assert state_exc.value.as_detail()["conflict_type"] == policy.CONFLICT_STATE

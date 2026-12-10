@@ -22,6 +22,7 @@ from app.preview import (
     verify_preview_token,
 )
 from app.preview import _b64url_decode
+from app.policy import PolicyError, enforce, permissions_for
 from app.revalidate import RevalidateClient, page_public_path
 
 # 自检用的固定口令串，仅离线演示、不接任何服务
@@ -188,5 +189,18 @@ def test_offline_selfcheck_script_reports_all_checks_passing():
     assert completed.returncode == 0, completed.stdout + completed.stderr
     lines = completed.stdout.strip().splitlines()
     assert "[FAIL]" not in completed.stdout
-    assert lines[-2].startswith("[offline-selfcheck] PASS ") and lines[-2].endswith(" checks")
+    assert lines[-2] == "[offline-selfcheck] PASS 16 checks"
     assert lines[-1] == "OFFLINE_SELFCHECK_EXIT=0"
+
+
+def test_offline_conflict_type_separates_version_and_state():
+    """离线锁死：同一 approve 请求，版本不符报 version，状态不符报 state。"""
+    admin = permissions_for(["site.admin"])
+    with pytest.raises(PolicyError) as stale:
+        enforce("approve", "draft", current_version=7, expected_version=6, permissions=admin)
+    with pytest.raises(PolicyError) as state:
+        enforce("approve", "draft", current_version=7, expected_version=7, permissions=admin)
+    assert stale.value.code == "VERSION_CONFLICT"
+    assert stale.value.as_detail()["conflict_type"] == "version"
+    assert state.value.code == "INVALID_STATE"
+    assert state.value.as_detail()["conflict_type"] == "state"

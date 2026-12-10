@@ -14,8 +14,7 @@ from ..policy import (
     PolicyError,
     check_org,
     check_rollback_target,
-    check_transition,
-    check_version,
+    enforce,
     next_status,
     publish_versions,
 )
@@ -26,11 +25,10 @@ from .serializers import revision_out
 
 
 def _enforce(page: SitePage, staff: StaffPrincipal, action: str, expected: int) -> None:
-    """跨组织、乐观锁与状态机三道判定全部交给 app/policy.py，真库与离线共用一套规则。"""
+    """跨组织、权限、乐观锁与状态机判定全部交给 app/policy.py，真库与离线共用一套规则。"""
     try:
         check_org(page.org_id, staff.org_id)
-        check_version(page.version, expected)
-        check_transition(action, page.status)
+        enforce(action, page.status, page.version, expected, staff.permissions)
     except PolicyError as exc:
         raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 

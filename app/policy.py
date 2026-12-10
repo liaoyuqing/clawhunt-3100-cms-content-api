@@ -92,27 +92,50 @@ def check_org(page_org_id: uuid.UUID, staff_org_id: uuid.UUID) -> None:
         raise PolicyError(404, "PAGE_NOT_FOUND", "页面不存在")
 
 
+# 两类 409 靠 conflict_type 区分：version = 乐观锁版本不符，state = 状态机不允许该动作。
+# 判定顺序固定为「先版本、后状态」（见 enforce()），保证版本冲突不会被状态冲突掩盖。
+CONFLICT_VERSION = "version"
+CONFLICT_STATE = "state"
+
+
 def check_version(current: int, expected: int) -> None:
-    """AC4：乐观锁号。请求携带的 version 落后（或超前）于当前值即 409。"""
+    """AC4：乐观锁号。请求携带的 version 落后（或超前）于当前值即 409 / conflict_type=version。"""
     if current != expected:
         raise PolicyError(
             409,
             "VERSION_CONFLICT",
             "页面已被他人修改，请拉取最新版本后重试",
-            {"current_version": current, "expected_version": expected},
+            {"conflict_type": CONFLICT_VERSION, "current_version": current, "expected_version": expected},
         )
 
 
 def check_transition(action: str, status: str) -> None:
-    """状态机：动作只允许在特定状态发起，否则 409 INVALID_STATE。"""
+    """状态机：动作只允许在特定状态发起，否则 409 / conflict_type=state。"""
     allowed = ALLOWED_TRANSITIONS[action]
     if status not in allowed:
         raise PolicyError(
             409,
             "INVALID_STATE",
             f"{action} 只允许 {'/'.join(sorted(allowed))} 状态，当前为 {status}",
-            {"current_status": status},
+            {"conflict_type": CONFLICT_STATE, "current_status": status},
         )
+
+
+def enforce(
+    action: str,
+    status: str,
+    current_version: int,
+    expected_version: int,
+    permissions: Iterable[str],
+) -> None:
+    """写操作的统一判定顺序：权限 → 版本 → 状态，三类互不掩盖。
+
+    顺序是契约的一部分：版本不符时直接报 version 冲突，不再暴露状态冲突，
+    避免调用方把「别人先改了」误判成「状态不允许」而白等状态变化。
+    """
+    check_permission(action, permissions)
+    check_version(current_version, expected_version)
+    check_transition(action, status)
 
 
 def next_status(action: str) -> str:

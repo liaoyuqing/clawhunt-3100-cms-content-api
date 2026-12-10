@@ -90,7 +90,7 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 [PASS] preview token sign -> verify roundtrip (exp-iat=1800)
 ...
 [PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
-[offline-selfcheck] PASS 15 checks
+[offline-selfcheck] PASS 16 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...................................                                      [100%]
 ```
@@ -123,7 +123,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：全绿（进度行 `[100%]`，当前 139 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
+   预期：全绿（进度行 `[100%]`，当前 156 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
    **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
@@ -168,6 +168,9 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 - 每次成功写操作 `version` 加一；请求体里的 `version` 与库中不一致返回 `409 VERSION_CONFLICT`，
   并回传 `current_version`，客户端据此合并后重试。
+- 两类 409 用 `conflict_type` 区分，判定顺序固定为「跨组织 → 权限 → 版本 → 状态」
+  （`app/policy.py::enforce`）：版本不符报 `conflict_type="version"`，版本一致而状态不允许才报
+  `conflict_type="state"`。同一请求同时撞上两类时只报版本冲突，避免把「别人先改了」误判成状态问题。
 - 已发布页面不能直接改内容，必须 `rollback` 到目标版本生成新草稿，再走提交与审核。
 - 线上内容由 `live_version` + `live_snapshot` 保存；`approve` 时把新版本写入 `site_page_revision` 并切换线上。
 
@@ -242,7 +245,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 错误形状
 
 ```json
-{"detail": {"code": "VERSION_CONFLICT", "message": "页面已被他人修改", "current_version": 7}}
+{"detail": {"code": "VERSION_CONFLICT", "conflict_type": "version", "message": "页面已被他人修改", "current_version": 7, "expected_version": 3}}
 ```
 
 请求体校验失败统一为 `422 VALIDATION_ERROR`，`detail.errors` 给出字段路径与原因。
@@ -259,8 +262,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
 | 404 | `REVISION_NOT_FOUND` | rollback 的目标 version 不是已发布版本（`detail.version` + `detail.published_versions`） |
-| 409 | `VERSION_CONFLICT` | 乐观锁冲突：请求体 `version` 与当前版本不一致（`detail.current_version`） |
-| 409 | `INVALID_STATE` | 版本一致但当前状态不允许该操作（`detail.current_status`），如对 draft 直接 approve、重复重新生成 |
+| 409 | `VERSION_CONFLICT` | 乐观锁冲突（`detail.conflict_type="version"`）：请求体 `version` 与当前版本不一致，附 `current_version`、`expected_version` |
+| 409 | `INVALID_STATE` | 状态机冲突（`detail.conflict_type="state"`）：版本一致但当前状态不允许该操作，如对 draft 直接 approve、重复重新生成，附 `current_status` |
 | 409 | `SLUG_TAKEN` | 同站点内 slug 已被占用 |
 | 422 | `MEDIA_NOT_FOUND` | 区块引用的素材不存在或不属于该站点 |
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
