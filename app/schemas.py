@@ -263,6 +263,10 @@ class PreviewTokenOut(BaseModel):
     preview_path: str
 
 
+class PreviewTokenIn(StrictModel):
+    ttl_seconds: int = Field(default=1800, ge=1, le=86400)
+
+
 class RevalidateReport(BaseModel):
     status: Literal["delivered", "failed"]
     response_status: int | None = None

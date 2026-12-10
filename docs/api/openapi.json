@@ -913,6 +913,20 @@
         "title": "PreviewPageOut",
         "type": "object"
       },
+      "PreviewTokenIn": {
+        "additionalProperties": false,
+        "properties": {
+          "ttl_seconds": {
+            "default": 1800,
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "title": "Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "title": "PreviewTokenIn",
+        "type": "object"
+      },
       "PreviewTokenOut": {
         "properties": {
           "expires_at": {
@@ -1959,6 +1973,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviewTokenIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {

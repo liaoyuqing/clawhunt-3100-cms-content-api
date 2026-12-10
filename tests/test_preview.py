@@ -30,6 +30,29 @@ def test_preview_token_returns_read_only_view_of_draft(client):
     assert client.get(f"/api/site-pages/{S.SITE_ID}/membership").status_code == 404
 
 
+def test_preview_token_longer_than_thirty_minutes_is_rejected(client):
+    page = S.create_page(client)
+    for requested in (1801, 3600, 86400):
+        rejected = client.post(
+            f"/api/site-admin/pages/{page['id']}/preview-token",
+            json={"ttl_seconds": requested},
+            headers=S.auth(S.ADMIN),
+        )
+        assert rejected.status_code == 422
+        detail = rejected.json()["detail"]
+        assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
+        assert detail["max_ttl_seconds"] == 1800
+        assert detail["requested_ttl_seconds"] == requested
+
+    capped = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": 1800},
+        headers=S.auth(S.ADMIN),
+    )
+    assert capped.status_code == 200
+    assert capped.json()["ttl_seconds"] == 1800
+
+
 def test_preview_token_lets_reviewers_inspect_in_review_page(client):
     page = S.create_page(client)
     page = S.submit_page(client, page)

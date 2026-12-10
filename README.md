@@ -118,7 +118,9 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式 `v1.<payload>.<signature>`，payload 为 base64url 的 JSON（页面、组织、站点、版本、签发与过期时间），
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。默认 30 分钟有效。
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。默认 30 分钟有效，有效期上限就是 30 分钟：
+请求体可带 `ttl_seconds`（1–1800，缺省取 `PREVIEW_TTL_SECONDS`），超过 1800 直接拒绝，返回
+`422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
 
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`

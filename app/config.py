@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     site_preview_secret: str = Field(min_length=16, description="预览令牌 HMAC 密钥")
     site_revalidate_url: str = Field(description="官网前端按路径重新生成接口的完整地址")
     site_revalidate_secret: str = Field(min_length=16, description="revalidate 请求体 HMAC 密钥")
-    preview_ttl_seconds: int = Field(default=1800, ge=60, le=3600)
+    preview_ttl_seconds: int = Field(default=1800, ge=60, le=1800)
     revalidate_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     db_schema: str | None = Field(default=None, description="把会话 search_path 指到一次性 schema，测试用")
     sql_echo: bool = False

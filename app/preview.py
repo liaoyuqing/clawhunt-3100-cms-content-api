@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 TOKEN_PREFIX = "v1"
+MAX_TTL_SECONDS = 1800
 
 
 class PreviewTokenError(Exception):
@@ -54,6 +55,12 @@ def sign_preview_token(
     ttl_seconds: int = 1800,
 ) -> tuple[str, datetime]:
     """签发只读单页的预览令牌，返回 (token, 过期时间)。"""
+    if ttl_seconds > MAX_TTL_SECONDS:
+        raise PreviewTokenError(
+            "PREVIEW_TTL_TOO_LONG",
+            422,
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
+        )
     expires_at = issued_at + timedelta(seconds=ttl_seconds)
     payload = {
         "v": 1,

@@ -9,7 +9,8 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
-from ..preview import sign_preview_token
+from ..errors import api_error
+from ..preview import MAX_TTL_SECONDS, sign_preview_token
 from ..schemas import (
     ApproveOut,
     BlocksPut,
@@ -19,6 +20,7 @@ from ..schemas import (
     PageOut,
     PageSummaryOut,
     PageUpdate,
+    PreviewTokenIn,
     PreviewTokenOut,
     RevalidateReport,
     RevisionOut,
@@ -184,12 +186,22 @@ def rollback_page(
 def issue_preview_token(
     page_id: uuid.UUID,
     request: Request,
+    body: PreviewTokenIn | None = None,
     session: Session = Depends(get_session),
     staff: StaffPrincipal = Depends(require("content.preview")),
     clock: Callable[[], datetime] = Depends(get_clock),
 ) -> PreviewTokenOut:
     page = page_service.get_page(session, staff, page_id)
     settings = request.app.state.settings
+    ttl_seconds = body.ttl_seconds if body is not None else settings.preview_ttl_seconds
+    if ttl_seconds > MAX_TTL_SECONDS:
+        raise api_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "PREVIEW_TTL_TOO_LONG",
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
+            max_ttl_seconds=MAX_TTL_SECONDS,
+            requested_ttl_seconds=ttl_seconds,
+        )
     now = clock()
     token, expires_at = sign_preview_token(
         settings.site_preview_secret,
@@ -198,14 +210,14 @@ def issue_preview_token(
         site_id=page.site_id,
         version=page.version,
         issued_at=now,
-        ttl_seconds=settings.preview_ttl_seconds,
+        ttl_seconds=ttl_seconds,
     )
     return PreviewTokenOut(
         page_id=page.id,
         token=token,
         issued_at=now,
         expires_at=expires_at,
-        ttl_seconds=settings.preview_ttl_seconds,
+        ttl_seconds=ttl_seconds,
         preview_path=f"/api/site-preview/{page.id}",
     )
 
