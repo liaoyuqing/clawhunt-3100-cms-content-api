@@ -1,0 +1,325 @@
+"""端到端冒烟：真实 uvicorn + 真实 PostgreSQL + 本地 webhook 接收器。
+
+必填环境变量：
+  DATABASE_URL            可写 PostgreSQL 16 连接串（脚本自建一次性 schema）
+  SITE_PREVIEW_SECRET     预览令牌签名密钥
+  SITE_REVALIDATE_SECRET  webhook 签名密钥
+可选环境变量：
+  SMOKE_SCHEMA            一次性 schema 名（默认随机）
+  SMOKE_HOST              服务监听与访问的主机（默认 IPv6 回环地址）
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import uvicorn
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app.config import Settings  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.security import StubStaffDirectory  # noqa: E402
+
+DEFAULT_HOST = "::1"
+SITE_ID = uuid.uuid4()
+ORG_ID = uuid.uuid4()
+ADMIN_ID = uuid.uuid4()
+EDITOR_ID = uuid.uuid4()
+PUBLISHER_ID = uuid.uuid4()
+ADMIN = "smoke-admin-token"
+EDITOR = "smoke-editor-token"
+PUBLISHER = "smoke-publisher-token"
+
+FAILURES: list[str] = []
+
+
+def check(step: str, condition: bool, detail: str = "") -> None:
+    mark = "PASS" if condition else "FAIL"
+    print(f"[{mark}] {step}{('  ' + detail) if detail else ''}")
+    if not condition:
+        FAILURES.append(step)
+
+
+class WebhookReceiver(BaseHTTPRequestHandler):
+    calls: list[dict] = []
+    signing_key = ""
+
+    def do_POST(self) -> None:  # noqa: N802
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        signature = self.headers.get("X-Revalidate-Signature", "")
+        expected = "sha256=" + hmac.new(self.signing_key.encode(), raw, hashlib.sha256).hexdigest()
+        self.calls.append(
+            {
+                "path": self.path,
+                "body": json.loads(raw) if raw else None,
+                "signature_ok": hmac.compare_digest(signature, expected),
+            }
+        )
+        payload = b'{"revalidated": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args) -> None:
+        return
+
+
+def receiver_class(host: str) -> type[ThreadingHTTPServer]:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+    class _Receiver(ThreadingHTTPServer):
+        address_family = family
+        daemon_threads = True
+
+    return _Receiver
+
+
+def make_staff() -> StubStaffDirectory:
+    entries = [
+        {"token": ADMIN, "id": str(ADMIN_ID), "org_id": str(ORG_ID), "roles": ["site.admin"]},
+        {"token": EDITOR, "id": str(EDITOR_ID), "org_id": str(ORG_ID), "roles": ["site.editor"]},
+        {"token": PUBLISHER, "id": str(PUBLISHER_ID), "org_id": str(ORG_ID), "roles": ["site.publisher"]},
+    ]
+    return StubStaffDirectory.from_json(json.dumps(entries))
+
+
+def prepare_schema(url: str, schema: str) -> None:
+    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    admin.dispose()
+    os.environ["DATABASE_URL"] = url
+    os.environ["DB_SCHEMA"] = schema
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    command.upgrade(config, "head")
+
+
+def drop_schema(url: str, schema: str) -> None:
+    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    admin.dispose()
+
+
+def auth(token: str) -> dict[str, str]:
+    return {"X-Staff-Token": token}
+
+
+def main() -> int:
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+    preview_key = os.environ.get("SITE_PREVIEW_SECRET", "").strip()
+    signing_key = os.environ.get("SITE_REVALIDATE_SECRET", "").strip()
+    missing = [name for name, value in (
+        ("DATABASE_URL", database_url),
+        ("SITE_PREVIEW_SECRET", preview_key),
+        ("SITE_REVALIDATE_SECRET", signing_key),
+    ) if not value]
+    if missing:
+        print("缺少环境变量: " + ", ".join(missing))
+        return 2
+
+    host = os.environ.get("SMOKE_HOST", DEFAULT_HOST)
+    schema = os.environ.get("SMOKE_SCHEMA") or ("smoke_" + uuid.uuid4().hex[:10])
+    prepare_schema(database_url, schema)
+
+    WebhookReceiver.signing_key = signing_key
+    receiver = receiver_class(host)((host, 0), WebhookReceiver)
+    receiver_port = receiver.server_address[1]
+    threading.Thread(target=receiver.serve_forever, daemon=True).start()
+
+    base = f"http://[{host}]" if ":" in host else f"http://{host}"
+    settings = Settings(
+        database_url=database_url,
+        db_schema=schema,
+        site_preview_secret=preview_key,
+        site_revalidate_url=f"{base}:{receiver_port}/api/revalidate",
+        site_revalidate_secret=signing_key,
+        preview_ttl_seconds=1800,
+    )
+    app = create_app(settings, staff_directory=make_staff())
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=0, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not server.started:
+        print("uvicorn 未能在 20 秒内启动")
+        return 2
+    port = server.servers[0].sockets[0].getsockname()[1]
+    client = httpx.Client(base_url=f"{base}:{port}", timeout=10)
+
+    try:
+        check("健康检查 /healthz", client.get("/healthz").status_code == 200)
+
+        media = client.post(
+            "/api/site-admin/media",
+            json={"site_id": str(SITE_ID), "media_key": "membership-hero", "kind": "image", "title": "首屏主图"},
+            headers=auth(ADMIN),
+        )
+        check("创建媒体素材", media.status_code == 201, f"HTTP {media.status_code}")
+        media_id = media.json()["id"]
+
+        page = client.post(
+            "/api/site-admin/pages",
+            json={"site_id": str(SITE_ID), "slug": "membership", "title": "会员空间", "summary": "产业资源连接"},
+            headers=auth(ADMIN),
+        )
+        check(
+            "创建页面（draft / v1）",
+            page.status_code == 201 and page.json()["status"] == "draft" and page.json()["version"] == 1,
+            f"HTTP {page.status_code}",
+        )
+        page_id = page.json()["id"]
+
+        blocks = client.put(
+            f"/api/site-admin/pages/{page_id}/blocks",
+            json={
+                "version": 1,
+                "blocks": [
+                    {"block_type": "hero", "payload": {"heading": "欢迎来到会员空间", "background_media_id": media_id}},
+                    {"block_type": "rich_text", "payload": {"html": "<p>会员权益说明</p>"}},
+                ],
+            },
+            headers=auth(ADMIN),
+        )
+        check("保存区块（v2）", blocks.status_code == 200 and blocks.json()["version"] == 2, f"HTTP {blocks.status_code}")
+
+        stale = client.put(
+            f"/api/site-admin/pages/{page_id}/blocks",
+            json={"version": 1, "blocks": []},
+            headers=auth(ADMIN),
+        )
+        check(
+            "落后版本保存被拒（409）",
+            stale.status_code == 409 and stale.json()["detail"]["code"] == "VERSION_CONFLICT",
+            f"HTTP {stale.status_code} {stale.json()['detail']['code']}",
+        )
+
+        draft_approve = client.post(
+            f"/api/site-admin/pages/{page_id}/approve",
+            json={"version": 2},
+            headers=auth(PUBLISHER),
+        )
+        check(
+            "草稿直接审核通过被拒（409）",
+            draft_approve.status_code == 409 and draft_approve.json()["detail"]["code"] == "INVALID_STATE",
+            f"HTTP {draft_approve.status_code} {draft_approve.json()['detail']['code']}",
+        )
+
+        submitted = client.post(
+            f"/api/site-admin/pages/{page_id}/submit",
+            json={"version": 2},
+            headers=auth(EDITOR),
+        )
+        check("提交审核（in_review / v3）", submitted.status_code == 200 and submitted.json()["status"] == "in_review", f"HTTP {submitted.status_code}")
+
+        approved = client.post(
+            f"/api/site-admin/pages/{page_id}/approve",
+            json={"version": 3},
+            headers=auth(PUBLISHER),
+        )
+        approved_body = approved.json()
+        check(
+            "审核通过并发布（v4）",
+            approved.status_code == 200
+            and approved_body["page"]["status"] == "published"
+            and approved_body["page"]["live_version"] == approved_body["page"]["version"],
+            f"HTTP {approved.status_code} live_version={approved_body['page']['live_version']}",
+        )
+        check(
+            "webhook 收到页面路径",
+            len(WebhookReceiver.calls) == 1
+            and WebhookReceiver.calls[0]["body"]["paths"] == ["/pages/membership"]
+            and WebhookReceiver.calls[0]["signature_ok"],
+            f"paths={WebhookReceiver.calls[0]['body']['paths']} signature_ok={WebhookReceiver.calls[0]['signature_ok']}",
+        )
+
+        live = client.get(f"/api/site-pages/{SITE_ID}/membership")
+        check("线上页面可读", live.status_code == 200 and live.json()["title"] == "会员空间", f"HTTP {live.status_code} version={live.json()['version']}")
+
+        token_response = client.post(
+            f"/api/site-admin/pages/{page_id}/preview-token",
+            json={},
+            headers=auth(ADMIN),
+        )
+        token_body = token_response.json()
+        preview = client.get(f"/api/site-preview/{page_id}?token={token_body['token']}")
+        check(
+            "预览令牌可读草稿视图",
+            token_response.status_code == 200 and preview.status_code == 200 and preview.json()["is_preview"] is True,
+            f"ttl={token_body['ttl_seconds']}s HTTP {preview.status_code}",
+        )
+
+        rolled = client.post(
+            f"/api/site-admin/pages/{page_id}/rollback/4",
+            json={"version": 4},
+            headers=auth(ADMIN),
+        )
+        after_live = client.get(f"/api/site-pages/{SITE_ID}/membership").json()
+        check(
+            "回滚生成新草稿且线上不变",
+            rolled.status_code == 200
+            and rolled.json()["status"] == "draft"
+            and rolled.json()["live_version"] == 4
+            and after_live["version"] == 4,
+            f"draft_version={rolled.json()['version']} live_version={after_live['version']}",
+        )
+
+        republished = client.post(
+            f"/api/site-admin/pages/{page_id}/submit",
+            json={"version": 5},
+            headers=auth(EDITOR),
+        )
+        client.post(
+            f"/api/site-admin/pages/{page_id}/approve",
+            json={"version": 6},
+            headers=auth(PUBLISHER),
+        )
+        check(
+            "再次发布后 webhook 再次收到同一路径",
+            republished.status_code == 200
+            and len(WebhookReceiver.calls) == 2
+            and WebhookReceiver.calls[1]["body"]["paths"] == ["/pages/membership"],
+            f"calls={len(WebhookReceiver.calls)}",
+        )
+
+        revisions = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=auth(ADMIN))
+        versions = [item["version"] for item in revisions.json()]
+        check("版本列表包含两次发布", revisions.status_code == 200 and 4 in versions and 7 in versions, f"versions={versions}")
+    finally:
+        client.close()
+        server.should_exit = True
+        thread.join(timeout=10)
+        receiver.shutdown()
+        drop_schema(database_url, schema)
+
+    if FAILURES:
+        print(f"SMOKE RESULT: FAIL ({len(FAILURES)} 项)")
+        return 1
+    print("SMOKE RESULT: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

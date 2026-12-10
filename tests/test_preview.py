@@ -1,0 +1,108 @@
+"""预览令牌：签发、校验、过期、越权。"""
+
+from __future__ import annotations
+
+from app.preview import sign_preview_token
+from tests import support as S
+
+
+def _issue(client, page, token=S.ADMIN):
+    return client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={},
+        headers=S.auth(token),
+    )
+
+
+def test_preview_token_returns_read_only_view_of_draft(client):
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
+    issued = _issue(client, page)
+    assert issued.status_code == 200
+    body = issued.json()
+    assert body["expires_at"] > body["issued_at"]
+    assert body["ttl_seconds"] == 1800
+    preview = client.get(f"/api/site-preview/{page['id']}?token={body['token']}")
+    assert preview.status_code == 200
+    draft = preview.json()
+    assert draft["status"] == "draft"
+    assert draft["blocks"][0]["payload"]["heading"] == "草稿首屏"
+    assert client.get(f"/api/site-pages/{S.SITE_ID}/membership").status_code == 404
+
+
+def test_preview_token_lets_reviewers_inspect_in_review_page(client):
+    page = S.create_page(client)
+    page = S.submit_page(client, page)
+    issued = _issue(client, page).json()
+    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    assert preview.status_code == 200
+    assert preview.json()["status"] == "in_review"
+
+
+def test_preview_token_expires_after_thirty_minutes(client, clock):
+    """AC3：签发 30 分钟以上的令牌不可用。"""
+    page = S.create_page(client)
+    issued = _issue(client, page).json()
+    clock.advance(minutes=30, seconds=1)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_EXPIRED"
+
+
+def test_preview_token_valid_before_expiry(client, clock):
+    page = S.create_page(client)
+    issued = _issue(client, page).json()
+    clock.advance(minutes=29, seconds=59)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    assert preview.status_code == 200
+
+
+def test_preview_token_rejects_tampering(client):
+    page = S.create_page(client)
+    token = _issue(client, page).json()["token"]
+    head, payload, signature = token.rsplit(".", 2)
+    flipped = signature[:-2] + ("aa" if signature[-2:] != "aa" else "bb")
+    preview = client.get(f"/api/site-preview/{page['id']}?token={head}.{payload}.{flipped}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
+
+
+def test_preview_token_is_scoped_to_one_page(client):
+    first = S.create_page(client, slug="membership")
+    second = S.create_page(client, slug="pricing", title="会员价格")
+    token = _issue(client, first).json()["token"]
+    preview = client.get(f"/api/site-preview/{second['id']}?token={token}")
+    assert preview.status_code == 403
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_SCOPE"
+
+
+def test_preview_token_signed_with_another_secret_is_invalid(client, clock, settings):
+    page = S.create_page(client)
+    token, _ = sign_preview_token(
+        "another-secret-value-0002",
+        page_id=page["id"],
+        org_id=S.ORG_ID,
+        site_id=S.SITE_ID,
+        version=page["version"],
+        issued_at=clock(),
+        ttl_seconds=1800,
+    )
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
+
+
+def test_preview_token_requires_permission(client):
+    page = S.create_page(client)
+    assert _issue(client, page, token=S.VIEWER).status_code == 403
+
+
+def test_preview_endpoint_requires_token(client):
+    page = S.create_page(client)
+    response = client.get(f"/api/site-preview/{page['id']}")
+    assert response.status_code == 422
+
+
+def test_preview_token_issued_for_other_org_page_is_404(client):
+    page = S.create_page(client)
+    assert _issue(client, page, token=S.OTHER_ORG_ADMIN).status_code == 404
