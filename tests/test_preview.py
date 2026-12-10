@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import math
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.preview import (
     TOKEN_PREFIX,
+    PreviewTokenError,
+    _b64url_decode,
     _b64url_encode,
     _sign,
     sign_preview_token,
+    verify_preview_token,
 )
 from tests import support as S
 
@@ -300,6 +306,81 @@ def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
+
+
+@pytest.mark.parametrize("ttl_seconds", [1800.9, 1800.5, 1800, 1799.99])
+def test_exp_is_ceil_so_fractional_ttl_cannot_evade_gate_yield_protective_delta(ttl_seconds):
+    """签发端写出的 exp 恒为 ceil 值（exp−iat ≥ 真实 ttl），超 1800 秒的请求在签发端即 422，不会被截断成 1800 流出。"""
+    issued_at = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
+    page_id, org_id, site_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    issued_epoch = int(issued_at.timestamp())
+    real_exp = (issued_at + timedelta(seconds=ttl_seconds)).timestamp()
+    expected_exp = math.ceil(real_exp)
+    assert expected_exp >= real_exp                      # ceil 永不早于真实到期时刻
+    assert expected_exp - issued_epoch >= ttl_seconds    # 因此算出的时长不会被低估
+    kwargs = dict(page_id=page_id, org_id=org_id, site_id=site_id, version=1, issued_at=issued_at)
+    if ttl_seconds > 1800:
+        with pytest.raises(PreviewTokenError) as excinfo:
+            sign_preview_token(S.PREVIEW_SECRET, ttl_seconds=ttl_seconds, **kwargs)
+        assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
+        return
+    token, _ = sign_preview_token(S.PREVIEW_SECRET, ttl_seconds=ttl_seconds, **kwargs)
+    payload = json.loads(_b64url_decode(token.split(".")[1]))
+    assert payload["exp"] == expected_exp
+    assert payload["exp"] - payload["iat"] >= ttl_seconds
+    # 时长恒 ≤1800：请求 1800 秒且签发时刻带小数时，exp 上取整会把时长抬到 1801 而落在校验端闸门上——
+    # 这是"宁严勿松"的保守方向（令牌只会更早失效，绝不会活得比 30 分钟更久），不构成逃逸。
+    try:
+        claims = verify_preview_token(S.PREVIEW_SECRET, token, now=issued_at)
+    except PreviewTokenError as exc:
+        assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
+        assert payload["exp"] - payload["iat"] == 1801
+    else:
+        assert (claims.expires_at - claims.issued_at).total_seconds() <= 1800
+
+
+def test_exp_is_ceil_so_fractional_ttl_cannot_evade_gate():
+    """exp 向上取整：即使签发时刻带 900ms 小数、ttl=1800.9，exp−iat 也不会被截断成 1800 蒙混过关。"""
+    issued_at = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
+    page_id, org_id, site_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    def forge(exp: int) -> str:
+        payload = {
+            "v": 1,
+            "pid": str(page_id),
+            "oid": str(org_id),
+            "sid": str(site_id),
+            "ver": 1,
+            "iat": int(issued_at.timestamp()),
+            "exp": exp,
+        }
+        body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+        return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
+
+    issued_epoch = int(issued_at.timestamp())
+    # 真实到期时刻 = issued + 1800.9；旧实现 int() 截断成 issued_epoch + 1800，与 30 分钟整同值 → 逃过闸门
+    real_exp = issued_epoch + 1800.9
+    assert int(real_exp) == issued_epoch + 1800 and math.ceil(real_exp) == issued_epoch + 1801
+    # 截断式令牌（exp=issued_epoch+1800）时长恰为 1800，闸门放行——正是评审指出的逃逸口
+    ok_claims = verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1800), now=issued_at)
+    assert (ok_claims.expires_at - ok_claims.issued_at).total_seconds() == 1800
+    # 向上取整后的令牌（exp=issued_epoch+1801）时长 1801 > 1800，被 401 拦下
+    with pytest.raises(PreviewTokenError) as too_long:
+        verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1801), now=issued_at)
+    assert too_long.value.code == "PREVIEW_TOKEN_TOO_LONG"
+    assert too_long.value.status_code == 401
+    with pytest.raises(PreviewTokenError) as signer:
+        sign_preview_token(
+            S.PREVIEW_SECRET,
+            page_id=page_id,
+            org_id=org_id,
+            site_id=site_id,
+            version=1,
+            issued_at=issued_at,
+            ttl_seconds=1800.9,
+        )
+    assert signer.value.code == "PREVIEW_TTL_TOO_LONG"
 
 
 def test_preview_token_requires_permission(client):

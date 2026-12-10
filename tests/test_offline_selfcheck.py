@@ -1,0 +1,155 @@
+"""离线自检的 pytest 版本：不请求 database 夹具，无需 TEST_DATABASE_URL 即可收集并执行。"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from app.preview import (
+    TOKEN_PREFIX,
+    PreviewTokenError,
+    _b64url_encode,
+    _sign as _sign_hmac,
+    parse_ttl_seconds,
+    sign_preview_token,
+    verify_preview_token,
+)
+from app.revalidate import RevalidateClient, page_public_path
+
+# 自检用的固定口令串，仅离线演示、不接任何服务
+ZELF_CHECK_PHRASE = "offline-selfcheck-secret-0001"
+PAGE_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
+ORG_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
+SITE_ID = uuid.UUID("33333333-3333-4333-8333-333333333333")
+ISSUED_AT = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+ISSUED_FRACTIONAL = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
+
+
+def _sign(ttl: float = 1800, issued_at: datetime = ISSUED_AT):
+    return sign_preview_token(
+        ZELF_CHECK_PHRASE,
+        page_id=PAGE_ID,
+        org_id=ORG_ID,
+        site_id=SITE_ID,
+        version=3,
+        issued_at=issued_at,
+        ttl_seconds=ttl,
+    )
+
+
+def _forge(payload: dict) -> str:
+    """不经签发接口，直接用真实密钥按协议拼令牌（模拟旧构建/其它签发路径）。"""
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
+
+
+def test_offline_sign_verify_roundtrip():
+    token, expires_at = _sign(1800)
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
+    assert claims.page_id == PAGE_ID and claims.site_id == SITE_ID and claims.version == 3
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+
+
+def test_offline_expired_token_is_rejected():
+    token, _ = _sign(1800)
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT + timedelta(seconds=1801))
+    assert excinfo.value.code == "PREVIEW_TOKEN_EXPIRED"
+    assert excinfo.value.status_code == 401
+
+
+def test_offline_tampered_signature_is_rejected():
+    token, _ = _sign(1800)
+    head, body, sig = token.split(".")
+    flipped = ("A" if sig[0] != "A" else "B") + sig[1:]
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, f"{head}.{body}.{flipped}", now=ISSUED_AT)
+    assert excinfo.value.code == "PREVIEW_TOKEN_INVALID"
+
+
+def test_offline_forged_over_thirty_minutes_is_rejected():
+    epoch = int(ISSUED_AT.timestamp())
+    token = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                    "ver": 1, "iat": epoch, "exp": epoch + 1801})
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
+    assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+
+
+def test_offline_exp_uses_ceil_not_truncation():
+    issued_epoch = int(ISSUED_FRACTIONAL.timestamp())
+    real_exp = (ISSUED_FRACTIONAL + timedelta(seconds=1799.5)).timestamp()
+    assert math.ceil(real_exp) >= real_exp
+    truncated = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                        "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800})
+    assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_FRACTIONAL).version == 1
+    ceiled = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                     "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1801})
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, ceiled, now=ISSUED_FRACTIONAL)
+    assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+
+
+def test_offline_fractional_ttl_over_limit_is_rejected_by_signer():
+    with pytest.raises(PreviewTokenError) as excinfo:
+        _sign(1800.9, ISSUED_FRACTIONAL)
+    assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
+
+
+@pytest.mark.parametrize("value, expected", [(1, "ok"), (1800, "ok")])
+def test_offline_ttl_edges_ok(value, expected):
+    assert parse_ttl_seconds(value) == value
+    assert expected == "ok"
+
+
+@pytest.mark.parametrize("value, code", [(1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")])
+def test_offline_ttl_edges_rejected(value, code):
+    with pytest.raises(PreviewTokenError) as excinfo:
+        parse_ttl_seconds(value)
+    assert excinfo.value.code == code
+
+
+def test_offline_revalidate_body_and_signature_header():
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = request.content
+        seen["signature"] = request.headers.get("X-Revalidate-Signature")
+        return httpx.Response(200)
+
+    client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(handler))
+    body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
+    assert json.loads(body) == {"paths": ["/pages/pricing"], "page_id": str(PAGE_ID), "version": 7}
+    expected = "sha256=" + hmac.new(ZELF_CHECK_PHRASE.encode(), body, hashlib.sha256).hexdigest()
+    assert client.signature(body) == expected
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is True and outcome.status_code == 200
+    assert seen["body"] == body and seen["signature"] == expected
+
+
+def test_offline_revalidate_server_error_is_not_ok():
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+    )
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is False and outcome.status_code == 500
+
+
+def test_offline_revalidate_connection_error_is_not_ok():
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(boom))
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is False and outcome.status_code is None

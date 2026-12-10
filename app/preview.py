@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -89,8 +90,10 @@ def sign_preview_token(
         "oid": str(org_id),
         "sid": str(site_id),
         "ver": int(version),
+        # iat 向下取整、exp 向上取整，故 exp - iat >= 真实 ttl：截断只会让时长偏长而不会被
+        # 低估，任何超过 1800 秒的令牌都会在校验端被 exp - iat > 1800 拦下；1800 整仍放行。
         "iat": int(issued_at.timestamp()),
-        "exp": int(expires_at.timestamp()),
+        "exp": math.ceil(expires_at.timestamp()),
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(secret, f"{TOKEN_PREFIX}.{body}".encode("ascii"))

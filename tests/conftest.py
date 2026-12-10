@@ -55,8 +55,15 @@ def database():
 
 
 @pytest.fixture(autouse=True)
-def clean_tables(database):
+def clean_tables(request):
+    """用完清表。只有真正请求了 database（或其下游 settings/client）的用例才连库，
+
+    离线自检用例（tests/test_offline_selfcheck.py 等）不触及 database，故无 TEST_DATABASE_URL 也能跑。
+    """
     yield
+    if "database" not in request.fixturenames:
+        return
+    database = request.getfixturevalue("database")
     with database["engine"].begin() as conn:
         conn.execute(text(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE"))
 
