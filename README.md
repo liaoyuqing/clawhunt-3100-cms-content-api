@@ -38,7 +38,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800，取值 1–1800 秒 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -50,14 +50,19 @@ tests/                 pytest 套件（自建一次性 schema）
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# POSIX
+. .venv/bin/activate
+# PowerShell
+.venv\Scripts\Activate.ps1
+
+python -m pip install -r requirements.txt
 alembic upgrade head
 python -m uvicorn app.main:app --port 8080
 ```
 
-Windows PowerShell 用 `.venv\Scripts\Activate.ps1` 激活、用 `$env:DATABASE_URL` 设置变量。
-容器内监听地址由启动参数决定，服务本身不写死任何地址。
+上面的激活命令二选一；不想激活时直接调用虚拟环境里的解释器（POSIX 用 `.venv/bin/python`，
+PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连接串用 `export DATABASE_URL=...`（POSIX）
+或 `$env:DATABASE_URL = ...`（PowerShell）设置。容器内监听地址由启动参数决定，服务本身不写死任何地址。
 
 ### 数据库
 
@@ -122,6 +127,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
 请求体可带 `ttl_seconds`（1–1800，缺省取 `PREVIEW_TTL_SECONDS`），超过 1800 直接拒绝，返回
 `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
 
+- 有效期不是 1–1800 的整数秒（0、负数、小数、字符串、布尔）：`422 PREVIEW_TTL_INVALID`，
+  回显 `requested_ttl_seconds` 与 `min_ttl_seconds=1`、`max_ttl_seconds=1800`
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
@@ -159,8 +166,11 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 测试
 
 ```bash
-pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt
+# POSIX
 export TEST_DATABASE_URL=postgresql+psycopg://...
+# PowerShell
+$env:TEST_DATABASE_URL = "postgresql+psycopg://..."
 python -m pytest -q
 ```
 
@@ -170,9 +180,14 @@ python -m pytest -q
 ## 端到端冒烟
 
 ```bash
+# POSIX
 export DATABASE_URL=postgresql+psycopg://...
 export SITE_PREVIEW_SECRET=...
 export SITE_REVALIDATE_SECRET=...
+# PowerShell（等价写法）
+$env:DATABASE_URL = "postgresql+psycopg://..."
+$env:SITE_PREVIEW_SECRET = "..."
+$env:SITE_REVALIDATE_SECRET = "..."
 python scripts/smoke_http.py
 ```
 

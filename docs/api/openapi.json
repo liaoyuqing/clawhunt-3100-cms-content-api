@@ -918,10 +918,7 @@
         "properties": {
           "ttl_seconds": {
             "default": 1800,
-            "maximum": 86400.0,
-            "minimum": 1.0,
-            "title": "Ttl Seconds",
-            "type": "integer"
+            "title": "Ttl Seconds"
           }
         },
         "title": "PreviewTokenIn",

@@ -264,7 +264,7 @@ class PreviewTokenOut(BaseModel):
 
 
 class PreviewTokenIn(StrictModel):
-    ttl_seconds: int = Field(default=1800, ge=1, le=86400)
+    ttl_seconds: Any = 1800
 
 
 class RevalidateReport(BaseModel):

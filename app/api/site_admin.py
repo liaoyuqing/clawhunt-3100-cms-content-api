@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from ..errors import api_error
-from ..preview import MAX_TTL_SECONDS, sign_preview_token
+from ..preview import MAX_TTL_SECONDS, MIN_TTL_SECONDS, sign_preview_token
 from ..schemas import (
     ApproveOut,
     BlocksPut,
@@ -34,6 +34,38 @@ from ..services.deliveries import deliver
 from .deps import get_clock, get_session
 
 router = APIRouter(prefix="/api/site-admin", tags=["site-admin"])
+
+
+def _preview_ttl(raw: object) -> int:
+    """预览令牌有效期只接受 1..1800 的整数秒，其它一律 422。"""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise api_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "PREVIEW_TTL_INVALID",
+            f"预览令牌有效期必须是 {MIN_TTL_SECONDS} 到 {MAX_TTL_SECONDS} 之间的整数秒",
+            requested_ttl_seconds=raw,
+            min_ttl_seconds=MIN_TTL_SECONDS,
+            max_ttl_seconds=MAX_TTL_SECONDS,
+        )
+    if raw < MIN_TTL_SECONDS:
+        raise api_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "PREVIEW_TTL_INVALID",
+            f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒",
+            requested_ttl_seconds=raw,
+            min_ttl_seconds=MIN_TTL_SECONDS,
+            max_ttl_seconds=MAX_TTL_SECONDS,
+        )
+    if raw > MAX_TTL_SECONDS:
+        raise api_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "PREVIEW_TTL_TOO_LONG",
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
+            requested_ttl_seconds=raw,
+            min_ttl_seconds=MIN_TTL_SECONDS,
+            max_ttl_seconds=MAX_TTL_SECONDS,
+        )
+    return raw
 
 
 @router.get("/pages", response_model=list[PageSummaryOut])
@@ -193,15 +225,8 @@ def issue_preview_token(
 ) -> PreviewTokenOut:
     page = page_service.get_page(session, staff, page_id)
     settings = request.app.state.settings
-    ttl_seconds = body.ttl_seconds if body is not None else settings.preview_ttl_seconds
-    if ttl_seconds > MAX_TTL_SECONDS:
-        raise api_error(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "PREVIEW_TTL_TOO_LONG",
-            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
-            max_ttl_seconds=MAX_TTL_SECONDS,
-            requested_ttl_seconds=ttl_seconds,
-        )
+    raw_ttl = body.ttl_seconds if body is not None else settings.preview_ttl_seconds
+    ttl_seconds = _preview_ttl(raw_ttl)
     now = clock()
     token, expires_at = sign_preview_token(
         settings.site_preview_secret,

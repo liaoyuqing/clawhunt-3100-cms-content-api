@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.preview import sign_preview_token
 from tests import support as S
 
@@ -51,6 +53,38 @@ def test_preview_token_longer_than_thirty_minutes_is_rejected(client):
     )
     assert capped.status_code == 200
     assert capped.json()["ttl_seconds"] == 1800
+
+
+@pytest.mark.parametrize("ttl", [0, -5])
+def test_preview_token_ttl_below_one_second_is_rejected(client, ttl):
+    page = S.create_page(client)
+    rejected = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": ttl},
+        headers=S.auth(S.ADMIN),
+    )
+    assert rejected.status_code == 422
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "PREVIEW_TTL_INVALID"
+    assert detail["requested_ttl_seconds"] == ttl
+    assert detail["min_ttl_seconds"] == 1
+    assert detail["max_ttl_seconds"] == 1800
+
+
+@pytest.mark.parametrize("ttl", ["1800", "abc", 12.5, True])
+def test_preview_token_ttl_non_integer_is_rejected(client, ttl):
+    page = S.create_page(client)
+    rejected = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": ttl},
+        headers=S.auth(S.ADMIN),
+    )
+    assert rejected.status_code == 422
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "PREVIEW_TTL_INVALID"
+    assert detail["requested_ttl_seconds"] == ttl
+    assert detail["min_ttl_seconds"] == 1
+    assert detail["max_ttl_seconds"] == 1800
 
 
 def test_preview_token_lets_reviewers_inspect_in_review_page(client):
