@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..errors import api_error
 from ..models import SiteMedia, SitePage, SitePageBlock
+from ..policy import PolicyError, check_transition, check_version
 from ..schemas import BlocksPut, MediaCreate, PageCreate, PageUpdate, media_refs_from_payload, media_refs_of_block
 from ..security import StaffPrincipal
 
@@ -31,24 +32,20 @@ def get_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, *, for
 
 
 def guard_version(page: SitePage, expected: int) -> None:
-    if page.version != expected:
-        raise api_error(
-            409,
-            "VERSION_CONFLICT",
-            "页面已被他人修改，请拉取最新版本后重试",
-            current_version=page.version,
-            expected_version=expected,
-        )
+    """AC4 乐观锁：判定本身在 app/policy.py::check_version（离线可测），这里只转成 HTTP 错误。"""
+    try:
+        check_version(page.version, expected)
+    except PolicyError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 
 
 def guard_draft(page: SitePage, action: str) -> None:
-    if page.status != "draft":
-        raise api_error(
-            409,
-            "INVALID_STATE",
-            f"{action} 只允许 draft 状态，当前为 {page.status}",
-            current_status=page.status,
-        )
+    """改内容只在草稿态：状态机同一套规则（policy.check_transition），只把提示语换成具体动作名。"""
+    try:
+        check_transition("submit", page.status)
+    except PolicyError as exc:
+        raise api_error(409, exc.code, f"{action} 只允许 draft 状态，当前为 {page.status}",
+                        current_status=page.status) from exc
 
 
 def load_blocks(session: Session, page_id: uuid.UUID) -> list[SitePageBlock]:

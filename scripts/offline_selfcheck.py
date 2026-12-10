@@ -2,8 +2,9 @@
 
 用法：python scripts/offline_selfcheck.py
 退出码：0 = 全部通过；1 = 有断言失败。
-覆盖：预览令牌 签发→校验 往返（过期 / 篡改 / 超长 / 向上取整）、ttl 边界解析、
-      revalidate 请求体 JSON 与 sha256= 签名头（httpx.MockTransport，进程内）。
+覆盖：预览令牌 签发→校验 往返（过期 / 篡改 / 超长 / iat 与 exp 同步向上取整）、ttl 边界解析、
+      revalidate 请求体 JSON 与 sha256= 签名头（httpx.MockTransport，进程内）、
+      工作流纯策略（app/policy.py：状态机 / 乐观锁 / 回滚目标 / 跨组织 / 权限矩阵 / 令牌窗口）。
 """
 
 from __future__ import annotations
@@ -32,6 +33,8 @@ from app.preview import (  # noqa: E402
     sign_preview_token,
     verify_preview_token,
 )
+from app.policy import PolicyError, check_org, check_preview_window, check_rollback_target, check_transition  # noqa: E402
+from app.policy import check_version, next_status, permissions_for, publish_versions  # noqa: E402
 from app.revalidate import RevalidateClient, page_public_path  # noqa: E402
 
 # 自检用的固定口令串，仅离线演示、不接任何服务
@@ -112,18 +115,27 @@ def too_long_forged():
 
 
 def exp_is_ceil():
-    # 1800.9 秒的请求在签发端就被 422 拦下；这里用 1799.5 观察同一取整机制：
-    # 真实到期 = issued + 1799.5s，int() 截断会把时长压成 1799/1800，ceil 则给出 1800/1801（永远 ≥ 真实 ttl）
-    real_exp = (ISSUED_AT_FRACTIONAL + timedelta(seconds=1799.5)).timestamp()
-    assert math.ceil(real_exp) >= real_exp
-    assert math.ceil(real_exp) - int(ISSUED_AT_FRACTIONAL.timestamp()) >= 1799.5
-    issued_epoch = int(ISSUED_AT_FRACTIONAL.timestamp())
+    # iat 与 exp 都向上取整：签发时刻带 900ms 时，1800 秒的令牌编码出的窗口仍是 1800，
+    # 必须被自己的校验端放行；而签发端对 1800.9 秒的请求照旧 422。
+    token, expires_at = sign_preview_token(
+        ZELF_CHECK_PHRASE,
+        page_id=PAGE_ID,
+        org_id=ORG_ID,
+        site_id=SITE_ID,
+        version=3,
+        issued_at=ISSUED_AT_FRACTIONAL,
+        ttl_seconds=1800,
+    )
+    verifier_claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT_FRACTIONAL)
+    assert (verifier_claims.expires_at - verifier_claims.issued_at).total_seconds() == 1800
+    assert verifier_claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+    issued_epoch = math.ceil(ISSUED_AT_FRACTIONAL.timestamp())
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
                "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     truncated = f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}"
-    # 截断（int）令牌时长恰为 1800 → 闸门放行；ceil 令牌时长为 1801 → 校验端 401 拦下
+    # 伪造的 1800 秒窗口放行、1801 秒窗口被 401 拦下（闸门语义 = 编码窗口超过 30 分钟即拒）
     assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_AT_FRACTIONAL).version == 1
     payload["exp"] = issued_epoch + 1801
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
@@ -190,20 +202,99 @@ def revalidate_failure():
     assert outcome.ok is False and outcome.status_code == 500
 
 
+def workflow_transitions():
+    state = "draft"
+    for action, expected in (("submit", "in_review"), ("approve", "published"), ("rollback", "draft")):
+        check_transition(action, state)
+        state = next_status(action)
+        assert state == expected, (action, state)
+
+
+def workflow_illegal_transition():
+    for action, state in (("approve", "draft"), ("submit", "published"), ("archive", "archived")):
+        try:
+            check_transition(action, state)
+        except PolicyError as exc:
+            assert (exc.status_code, exc.code) == (409, "INVALID_STATE"), (action, state, exc.code)
+        else:
+            raise AssertionError(f"{action} 在 {state} 上未被拒绝")
+
+
+def workflow_optimistic_lock():
+    check_version(7, 7)
+    try:
+        check_version(7, 6)
+    except PolicyError as exc:
+        assert (exc.status_code, exc.code) == (409, "VERSION_CONFLICT")
+        assert exc.as_detail()["current_version"] == 7 and exc.as_detail()["expected_version"] == 6
+    else:
+        raise AssertionError("落后 version 未被拒绝")
+    assert publish_versions(7) == (7, 8)
+
+
+def workflow_rollback_target():
+    check_rollback_target(4, [7, 4])
+    try:
+        check_rollback_target(5, [7, 4])
+    except PolicyError as exc:
+        assert (exc.status_code, exc.code) == (404, "REVISION_NOT_FOUND")
+        assert exc.as_detail()["published_versions"] == [4, 7]
+    else:
+        raise AssertionError("未发布版本被允许回滚")
+
+
+def workflow_cross_org():
+    try:
+        check_org(uuid.uuid4(), ORG_ID)
+    except PolicyError as exc:
+        assert (exc.status_code, exc.code) == (404, "PAGE_NOT_FOUND")
+    else:
+        raise AssertionError("跨组织未被当作 404")
+    check_org(ORG_ID, ORG_ID)
+
+
+def workflow_permissions():
+    editor = permissions_for(["site.editor"])
+    publisher = permissions_for(["site.publisher"])
+    assert "content.submit" in editor and "content.publish" not in editor
+    assert "content.publish" in publisher and "content.submit" not in publisher
+    assert permissions_for(["site.viewer"]) == frozenset({"content.read"})
+
+
+def workflow_preview_window():
+    for ttl in (1, 900, 1800):
+        assert check_preview_window(ttl) == float(ttl)
+    for ttl, code in ((1800.5, "PREVIEW_TTL_TOO_LONG"), (1801, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID")):
+        try:
+            check_preview_window(ttl)
+        except PolicyError as exc:
+            assert exc.code == code, (ttl, exc.code)
+        else:
+            raise AssertionError(f"ttl={ttl} 未被拒绝")
+
+
 def main() -> int:
     checks = [
         ("preview token sign -> verify roundtrip (exp-iat=1800)", roundtrip),
         ("expired token -> PREVIEW_TOKEN_EXPIRED", expired),
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
         ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
-        ("exp uses ceil so 1800.9s cannot evade the gate", exp_is_ceil),
+        ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
         ("parse_ttl_seconds edges: 1 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
         ("revalidate body JSON + sha256= signature header", revalidate_body_and_header),
         ("revalidate 500 -> DeliveryOutcome.ok=False", revalidate_failure),
+        ("workflow policy: draft -> in_review -> published -> rollback", workflow_transitions),
+        ("workflow policy: illegal transitions -> 409 INVALID_STATE", workflow_illegal_transition),
+        ("workflow policy: stale version -> 409 VERSION_CONFLICT", workflow_optimistic_lock),
+        ("workflow policy: rollback to unpublished -> 404 REVISION_NOT_FOUND", workflow_rollback_target),
+        ("workflow policy: cross-org page -> 404 PAGE_NOT_FOUND", workflow_cross_org),
+        ("workflow policy: editor cannot publish, publisher cannot submit", workflow_permissions),
+        ("workflow policy: preview window 1..1800s accepted, beyond rejected", workflow_preview_window),
     ]
     for name, fn in checks:
         check(name, fn)
     code = 1 if FAILED else 0
+    print(f"[offline-selfcheck] {'PASS' if not FAILED else 'FAIL'} {len(checks) - len(FAILED)} checks")
     print(f"OFFLINE_SELFCHECK_EXIT={code}")
     return code
 

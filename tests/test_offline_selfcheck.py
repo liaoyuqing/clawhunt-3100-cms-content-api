@@ -21,6 +21,7 @@ from app.preview import (
     sign_preview_token,
     verify_preview_token,
 )
+from app.preview import _b64url_decode
 from app.revalidate import RevalidateClient, page_public_path
 
 # 自检用的固定口令串，仅离线演示、不接任何服务
@@ -42,6 +43,10 @@ def _sign(ttl: float = 1800, issued_at: datetime = ISSUED_AT):
         issued_at=issued_at,
         ttl_seconds=ttl,
     )
+
+
+def _decode_body(token: str) -> dict:
+    return json.loads(_b64url_decode(token.split(".")[1]))
 
 
 def _forge(payload: dict) -> str:
@@ -85,17 +90,24 @@ def test_offline_forged_over_thirty_minutes_is_rejected():
     assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
 
 
-def test_offline_exp_uses_ceil_not_truncation():
-    issued_epoch = int(ISSUED_FRACTIONAL.timestamp())
-    real_exp = (ISSUED_FRACTIONAL + timedelta(seconds=1799.5)).timestamp()
-    assert math.ceil(real_exp) >= real_exp
-    truncated = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                        "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800})
-    assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_FRACTIONAL).version == 1
-    ceiled = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+def test_offline_iat_and_exp_both_ceil_keep_thirty_minute_window():
+    token, _ = _sign(1800, ISSUED_FRACTIONAL)
+    payload = _decode_body(token)
+    assert payload["iat"] == math.ceil(ISSUED_FRACTIONAL.timestamp())
+    assert payload["exp"] - payload["iat"] == 1800
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL)
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+
+
+def test_offline_forged_thirty_minute_window_passes_and_1801_is_rejected():
+    issued_epoch = int(ISSUED_AT.timestamp())
+    exact = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                    "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800})
+    assert verify_preview_token(ZELF_CHECK_PHRASE, exact, now=ISSUED_AT).version == 1
+    longer = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
                      "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1801})
     with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, ceiled, now=ISSUED_FRACTIONAL)
+        verify_preview_token(ZELF_CHECK_PHRASE, longer, now=ISSUED_AT)
     assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
 
 
@@ -153,3 +165,28 @@ def test_offline_revalidate_connection_error_is_not_ok():
     client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(boom))
     outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
     assert outcome.ok is False and outcome.status_code is None
+
+
+def test_offline_selfcheck_script_reports_all_checks_passing():
+    """直接跑 scripts/offline_selfcheck.py（子进程、无 TEST_DATABASE_URL），必须打印 PASS n checks 且退出码 0。"""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = {key: value for key, value in os.environ.items() if key != "TEST_DATABASE_URL"}
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run(
+        [sys.executable, str(root / "scripts" / "offline_selfcheck.py")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=root,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    lines = completed.stdout.strip().splitlines()
+    assert "[FAIL]" not in completed.stdout
+    assert lines[-2].startswith("[offline-selfcheck] PASS ") and lines[-2].endswith(" checks")
+    assert lines[-1] == "OFFLINE_SELFCHECK_EXIT=0"

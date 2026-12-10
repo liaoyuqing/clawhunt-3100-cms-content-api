@@ -71,6 +71,33 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
 
 `DB_SCHEMA` 可把五张表建在独立 schema 里，便于多环境隔离；`alembic_version` 也落在同一 schema。
 
+## 离线自检（不连库、不连网，30 秒内出结果）
+
+状态机、乐观锁号、回滚目标、跨组织 404、权限矩阵、预览令牌窗口这些**判定规则**全部集中在
+`app/policy.py`（纯函数模块：只吃普通值与 dataclass，不 import SQLAlchemy、不连库），
+`app/services/workflow.py` 与 `app/api/site_admin.py` 的真库路径调用的也是它，所以下面两条命令
+覆盖的就是线上跑的那套规则，不需要 PostgreSQL：
+
+```bash
+python -m pip install -r requirements.txt pytest httpx
+python scripts/offline_selfcheck.py            # 进程内自检
+python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
+```
+
+预期输出（实测）：
+
+```text
+[PASS] preview token sign -> verify roundtrip (exp-iat=1800)
+...
+[PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
+[offline-selfcheck] PASS 15 checks
+OFFLINE_SELFCHECK_EXIT=0
+...................................                                      [100%]
+```
+
+即 15 项自检全 PASS、退出码 0；两个离线测试文件共 51 条用例全绿、退出码 0。
+只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
+
 ## 复现步骤（从零到全绿，每步含预期输出）
 
 在仓库根目录按顺序执行；激活命令 POSIX 用 `. .venv/bin/activate`、PowerShell 用 `.venv\Scripts\Activate.ps1`，
@@ -96,7 +123,7 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：`91 passed`（进度行 `[100%]`），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
+   预期：全绿（进度行 `[100%]`，当前 139 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
    **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。

@@ -9,25 +9,10 @@ from typing import Protocol
 
 from fastapi import Header, HTTPException, Request
 
-ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
-    "site.admin": frozenset(
-        {
-            "content.read",
-            "content.edit",
-            "content.submit",
-            "content.review",
-            "content.publish",
-            "content.archive",
-            "content.preview",
-            "media.write",
-        }
-    ),
-    "site.editor": frozenset({"content.read", "content.edit", "content.submit", "content.preview", "media.write"}),
-    "site.publisher": frozenset(
-        {"content.read", "content.review", "content.publish", "content.archive", "content.preview"}
-    ),
-    "site.viewer": frozenset({"content.read"}),
-}
+from . import policy
+
+# 权限矩阵的唯一实现放在 app/policy.py（纯函数、可离线测），这里只做再导出。
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = policy.ROLE_PERMISSIONS
 
 
 @dataclass(frozen=True)
@@ -39,10 +24,7 @@ class StaffPrincipal:
 
     @property
     def permissions(self) -> frozenset[str]:
-        granted: set[str] = set()
-        for role in self.roles:
-            granted |= ROLE_PERMISSIONS.get(role, frozenset())
-        return frozenset(granted)
+        return policy.permissions_for(self.roles)
 
 
 class StaffDirectory(Protocol):

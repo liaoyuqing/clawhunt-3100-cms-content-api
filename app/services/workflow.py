@@ -10,16 +10,29 @@ from sqlalchemy.orm import Session
 
 from ..errors import api_error
 from ..models import SitePage, SitePageBlock, SitePageRevision
+from ..policy import (
+    PolicyError,
+    check_org,
+    check_rollback_target,
+    check_transition,
+    check_version,
+    next_status,
+    publish_versions,
+)
 from ..schemas import RollbackIn, TransitionIn, media_refs_from_payload
 from ..security import StaffPrincipal
-from .pages import (
-    get_page,
-    guard_version,
-    load_blocks,
-    media_counts,
-    sync_media_usage,
-)
+from .pages import get_page, load_blocks, media_counts, sync_media_usage
 from .serializers import revision_out
+
+
+def _enforce(page: SitePage, staff: StaffPrincipal, action: str, expected: int) -> None:
+    """跨组织、乐观锁与状态机三道判定全部交给 app/policy.py，真库与离线共用一套规则。"""
+    try:
+        check_org(page.org_id, staff.org_id)
+        check_version(page.version, expected)
+        check_transition(action, page.status)
+    except PolicyError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 
 
 def content_snapshot(page: SitePage, blocks: list[SitePageBlock]) -> dict:
@@ -65,15 +78,8 @@ def _write_revision(
 
 def submit(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    if page.status != "draft":
-        raise api_error(
-            409,
-            "INVALID_STATE",
-            f"submit 只允许 draft 状态，当前为 {page.status}",
-            current_status=page.status,
-        )
-    page.status = "in_review"
+    _enforce(page, staff, "submit", body.version)
+    page.status = next_status("submit")
     page.version += 1
     page.updated_at = now
     session.flush()
@@ -82,21 +88,14 @@ def submit(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: Tr
 
 def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    if page.status != "in_review":
-        raise api_error(
-            409,
-            "INVALID_STATE",
-            f"approve 只允许 in_review 状态，当前为 {page.status}",
-            current_status=page.status,
-        )
+    _enforce(page, staff, "approve", body.version)
     blocks = load_blocks(session, page.id)
-    new_version = page.version + 1
+    _, new_version = publish_versions(page.version)
     snapshot = _write_revision(session, page, blocks, new_version, staff, now)
     page.live_version = new_version
     page.live_snapshot = snapshot
     page.published_at = now
-    page.status = "published"
+    page.status = next_status("approve")
     page.version = new_version
     page.updated_at = now
     page.last_rejection_reason = None
@@ -107,17 +106,10 @@ def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
 def reject(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
     reason = (body.reason or "").strip()
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    if page.status != "in_review":
-        raise api_error(
-            409,
-            "INVALID_STATE",
-            f"reject 只允许 in_review 状态，当前为 {page.status}",
-            current_status=page.status,
-        )
+    _enforce(page, staff, "reject", body.version)
     if not reason:
         raise api_error(422, "REJECT_REASON_REQUIRED", "驳回必须填写理由", field="reason")
-    page.status = "draft"
+    page.status = next_status("reject")
     page.last_rejection_reason = reason
     page.last_rejected_at = now
     page.version += 1
@@ -128,17 +120,8 @@ def reject(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: Tr
 
 def archive(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    if page.status == "in_review":
-        raise api_error(
-            409,
-            "INVALID_STATE",
-            "审核中的页面不能直接归档，请先驳回或通过审核",
-            current_status=page.status,
-        )
-    if page.status == "archived":
-        raise api_error(409, "INVALID_STATE", "页面已归档", current_status=page.status)
-    page.status = "archived"
+    _enforce(page, staff, "archive", body.version)
+    page.status = next_status("archive")
     page.live_version = None
     page.live_snapshot = None
     page.version += 1
@@ -153,20 +136,12 @@ def _resolve_snapshot(session: Session, page: SitePage, target_version: int) -> 
     version 是页面级单调计数器，每次成功发布时 +1；草稿编辑、提交、驳回、回滚也会推进它。
     因此 request 里的 target_version 必须命中一条已发布记录，否则一律 404，绝不回退到草稿。
     """
-    row = session.execute(
-        select(SitePageRevision).where(
-            SitePageRevision.page_id == page.id,
-            SitePageRevision.version == target_version,
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        raise api_error(
-            404,
-            "REVISION_NOT_FOUND",
-            f"页面不存在版本 {target_version} 的已发布快照",
-            version=target_version,
-            published_versions=[item.version for item in published_versions(session, page)],
-        )
+    rows = published_versions(session, page)
+    try:
+        check_rollback_target(target_version, [item.version for item in rows])
+    except PolicyError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
+    row = next(item for item in rows if item.version == target_version)
     return {"title": row.title, "summary": row.summary, "blocks": row.blocks}
 
 
@@ -190,9 +165,7 @@ def rollback(
     now: datetime,
 ) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    if page.status == "archived":
-        raise api_error(409, "INVALID_STATE", "已归档的页面不能回滚", current_status=page.status)
+    _enforce(page, staff, "rollback", body.version)
     snapshot = _resolve_snapshot(session, page, target_version)
     current = load_blocks(session, page.id)
     before = media_counts(current)
@@ -222,7 +195,7 @@ def rollback(
     sync_media_usage(session, before, after, now)
     page.title = snapshot.get("title") or page.title
     page.summary = snapshot.get("summary")
-    page.status = "draft"
+    page.status = next_status("rollback")
     page.version += 1
     page.updated_at = now
     page.last_rejection_reason = None

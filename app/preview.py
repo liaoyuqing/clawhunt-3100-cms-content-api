@@ -90,9 +90,10 @@ def sign_preview_token(
         "oid": str(org_id),
         "sid": str(site_id),
         "ver": int(version),
-        # iat 向下取整、exp 向上取整，故 exp - iat >= 真实 ttl：截断只会让时长偏长而不会被
-        # 低估，任何超过 1800 秒的令牌都会在校验端被 exp - iat > 1800 拦下；1800 整仍放行。
-        "iat": int(issued_at.timestamp()),
+        # iat 与 exp 都向上取整：整数 ttl 满足 ceil(x+n) - ceil(x) = n，编码窗口恰好等于 ttl，
+        # 1800 秒的令牌就是 1800 秒、不会被自己的校验端判成超时；ttl 带小数时窗口 <= ceil(ttl)，
+        # 只可能比真实时长偏短不到 1 秒（提前失效，安全方向），绝不会凭空多出 1 秒。
+        "iat": math.ceil(issued_at.timestamp()),
         "exp": math.ceil(expires_at.timestamp()),
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
