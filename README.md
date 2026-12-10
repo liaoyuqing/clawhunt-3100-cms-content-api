@@ -1,0 +1,178 @@
+# 会员空间平台 · 官网内容管理接口
+
+面向官网内容编辑与运营的后端服务：页面草稿、区块结构化编辑、审核流转、发布与版本回滚、
+只读预览令牌，以及发布后通知官网前端按路径重新生成静态页面。
+
+## 技术栈
+
+- Python 3.11、FastAPI 0.115、Pydantic v2
+- SQLAlchemy 2.0 + Alembic 1.14
+- PostgreSQL 16（rg 扩展与 pgvector 实例均可运行，本服务不使用向量列）
+- 测试：pytest 8 + Starlette TestClient
+
+## 目录
+
+```
+app/
+  api/site_admin.py     后台接口：页面、区块、审核、回滚、预览令牌、媒体
+  api/public.py         公开读取：线上页面、预览页
+  api/deps.py           会话与时钟依赖
+  services/pages.py     页面、区块、媒体的写路径与乐观锁
+  services/workflow.py  状态机、版本快照、回滚
+  services/deliveries.py 发布后 webhook 投递与重试
+  models.py             SQLAlchemy 模型
+  schemas.py            Pydantic 请求/响应模型与区块校验
+  preview.py            预览令牌 HMAC 签发与校验
+  revalidate.py         webhook 客户端与签名
+  security.py           员工身份与内容权限
+migrations/             Alembic 迁移
+scripts/export_openapi.py  导出 OpenAPI 文档
+scripts/smoke_http.py      端到端冒烟（真实 HTTP + 真实数据库）
+tests/                 pytest 套件（自建一次性 schema）
+```
+
+## 环境变量
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
+| `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
+| `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800 |
+| `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
+| `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
+| `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
+| `SITE_STAFF_STUB` | 否 | 员工目录桩数据（JSON 数组），生产由 S2-IAM 替换 |
+
+`.env.example` 给出全部键名；仓库不提交 `.env`，也不保存任何真实凭据。
+
+## 安装与启动
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+alembic upgrade head
+python -m uvicorn app.main:app --port 8080
+```
+
+Windows PowerShell 用 `.venv\Scripts\Activate.ps1` 激活、用 `$env:DATABASE_URL` 设置变量。
+容器内监听地址由启动参数决定，服务本身不写死任何地址。
+
+### 数据库
+
+迁移在 `migrations/versions/0001_content_management.py`，包含页面、区块、版本、媒体、webhook 投递五张表，
+以及 `(site_id, slug)` 与 `(page_id, position)` 两个部分唯一索引（软删行不参与唯一约束）。
+
+`DB_SCHEMA` 可把五张表建在独立 schema 里，便于多环境隔离；`alembic_version` 也落在同一 schema。
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/site-admin/pages` | 列表，支持 status / q / site_id / 分页 |
+| POST | `/api/site-admin/pages` | 新建草稿（v1） |
+| GET | `/api/site-admin/pages/{page_id}` | 详情含区块 |
+| PUT | `/api/site-admin/pages/{page_id}` | 改标题/slug/摘要 |
+| PUT | `/api/site-admin/pages/{page_id}/blocks` | 整体替换区块，按 `block_type` 校验 payload |
+| POST | `/api/site-admin/pages/{page_id}/submit` | 提交审核 |
+| POST | `/api/site-admin/pages/{page_id}/approve` | 审核通过并发布 |
+| POST | `/api/site-admin/pages/{page_id}/reject` | 驳回，必须带理由 |
+| POST | `/api/site-admin/pages/{page_id}/archive` | 归档并下线 |
+| GET | `/api/site-admin/pages/{page_id}/revisions` | 历史版本（倒序） |
+| POST | `/api/site-admin/pages/{page_id}/rollback/{version}` | 回滚某版本，生成新草稿 |
+| POST | `/api/site-admin/pages/{page_id}/preview-token` | 签发只读预览令牌 |
+| POST | `/api/site-admin/pages/{page_id}/revalidate` | 重试重新生成 |
+| POST/GET | `/api/site-admin/media` | 登记与查询素材，维护引用计数 |
+| GET | `/api/site-pages/{site_id}/{slug}` | 线上页面（免登录） |
+| GET | `/api/site-preview/{page_id}?token=` | 预览页（免登录，凭令牌） |
+
+完整契约见 `docs/api/openapi.json`，可重新生成：
+
+```bash
+python scripts/export_openapi.py
+```
+
+## 状态机与版本
+
+```
+draft --submit--> in_review --approve--> published
+                     |  \--reject(理由)--> draft
+                     +--archive--> archived
+draft/published --archive--> archived   （published 归档时一并下线）
+```
+
+- 每次成功写操作 `version` 加一；请求体里的 `version` 与库中不一致返回 `409 VERSION_CONFLICT`，
+  并回传 `current_version`，客户端据此合并后重试。
+- 已发布页面不能直接改内容，必须 `rollback` 到目标版本生成新草稿，再走提交与审核。
+- 线上内容由 `live_version` + `live_snapshot` 保存；`approve` 时把新版本写入 `site_page_revision` 并切换线上。
+- `rollback` 只复制内容到工作区并置为 `draft`，不动 `live_version` / `live_snapshot`，所以审核通过前线上不变。
+
+## 区块
+
+`hero`、`rich_text`、`image_gallery`、`cta`、`faq`、`video` 六种，payload 由 Pydantic 按类型分别校验，
+未声明的字段一律拒绝；`rich_text` 拒绝内联脚本与事件属性；`cta` 只接受站内相对路径或 https 地址。
+保存区块时按 `background_media_id` / `media_ids` / `media_id` 与 `poster_media_id` 统计引用，
+素材的 `usage_count` 随之增减且不低于 0。
+
+## 预览令牌
+
+格式 `v1.<payload>.<signature>`，payload 为 base64url 的 JSON（页面、组织、站点、版本、签发与过期时间），
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。默认 30 分钟有效。
+
+- 过期：`401 PREVIEW_TOKEN_EXPIRED`
+- 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
+- 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
+
+## 发布后重新生成
+
+`approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体 `{paths, page_id, version}`，
+`paths` 为受影响页面路径（`/pages/{slug}`）；请求头 `X-Revalidate-Signature: sha256=<hex>` 是请求体的 HMAC-SHA256。
+
+投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数）。webhook 失败不回滚发布，
+接口仍返回 200 并在 `revalidate.status` 标为 `failed`，可用 `POST /api/site-admin/pages/{page_id}/revalidate` 重试。
+
+## 权限
+
+员工身份由 `X-Staff-Token` 头传入，经 `StaffDirectory` 换成 `StaffPrincipal`；
+`StubStaffDirectory` 是本地桩，接 S2-IAM 时只需实现同一个协议。
+
+| 角色 | 权限 |
+| --- | --- |
+| `site.admin` | 读、编辑、提交、审核、发布、归档、预览、素材 |
+| `site.editor` | 读、编辑、提交、预览、素材 |
+| `site.publisher` | 读、审核、发布、归档、预览 |
+| `site.viewer` | 读 |
+
+跨组织的页面与素材一律按不存在处理（404），不泄露其他租户数据。
+
+## 错误形状
+
+```json
+{"detail": {"code": "VERSION_CONFLICT", "message": "页面已被他人修改", "current_version": 7}}
+```
+
+请求体校验失败统一为 `422 VALIDATION_ERROR`，`detail.errors` 给出字段路径与原因。
+
+## 测试
+
+```bash
+pip install -r requirements-dev.txt
+export TEST_DATABASE_URL=postgresql+psycopg://...
+python -m pytest -q
+```
+
+套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema、跑迁移、用例结束后 `DROP SCHEMA ... CASCADE`，
+不会碰默认 schema 的任何表。覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
+
+## 端到端冒烟
+
+```bash
+export DATABASE_URL=postgresql+psycopg://...
+export SITE_PREVIEW_SECRET=...
+export SITE_REVALIDATE_SECRET=...
+python scripts/smoke_http.py
+```
+
+脚本拉起真实 uvicorn 与一个本地 webhook 接收器，走完建素材、建页面、存区块、提交、发布、
+预览、回滚、再发布，逐项打印 `PASS/FAIL`，最后清理一次性 schema。
