@@ -122,7 +122,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 ## 预览令牌
 
-格式 `v1.<payload>.<signature>`，payload 为 base64url 的 JSON（页面、组织、站点、版本、签发与过期时间），
+格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
 签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。默认 30 分钟有效，有效期上限就是 30 分钟：
 请求体可带 `ttl_seconds`（1–1800，缺省取 `PREVIEW_TTL_SECONDS`），超过 1800 直接拒绝，返回
 `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
@@ -136,7 +136,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 发布后重新生成
 
 `approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体 `{paths, page_id, version}`，
-`paths` 为受影响页面路径（`/pages/{slug}`）；请求头 `X-Revalidate-Signature: sha256=<hex>` 是请求体的 HMAC-SHA256。
+`paths` 为受影响页面路径（`/pages/{slug}`）；请求头 `X-Revalidate-Signature` 取 `sha256=` 加请求体的 HMAC-SHA256 十六进制摘要。
 
 投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数）。webhook 失败不回滚发布，
 接口仍返回 200 并在 `revalidate.status` 标为 `failed`，可用 `POST /api/site-admin/pages/{page_id}/revalidate` 重试。

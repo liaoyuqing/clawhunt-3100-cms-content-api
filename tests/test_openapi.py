@@ -10,7 +10,7 @@ import json
 
 def _spec() -> dict:
     settings = Settings(
-        database_url="postgresql+psycopg://cms:secret@db.internal:5432/site_content",
+        database_url="postgresql+psycopg://cms@db.internal:5432/site_content",
         db_schema=None,
         site_preview_secret=S.PREVIEW_SECRET,
         site_revalidate_url=S.REVALIDATE_URL,
