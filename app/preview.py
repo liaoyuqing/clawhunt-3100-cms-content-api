@@ -9,11 +9,15 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 TOKEN_PREFIX = "v1"
-# 有效期闭区间 [1, 1800] 秒：1800 秒即 30 分钟整，允许；超过 1800 秒拒绝。
+# 有效期闭区间 [1, 1800] 秒（含两端，允许小数秒）：1800 秒即 30 分钟整，等于不是超过，允许；
+# 严格大于 1800 秒才拒绝，所以默认值与上界同为 1800。
 MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
+MIN_TTL = Decimal(MIN_TTL_SECONDS)
+MAX_TTL = Decimal(MAX_TTL_SECONDS)
 
 
 class PreviewTokenError(Exception):
@@ -22,6 +26,26 @@ class PreviewTokenError(Exception):
         self.code = code
         self.status_code = status_code
         self.message = message
+
+
+def parse_ttl_seconds(raw: object) -> Decimal:
+    """把请求里的 ttl_seconds 解析成 Decimal，并按闭区间 [1, 1800] 精确比较。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, "预览令牌有效期必须是数字（秒），可用小数")
+    ttl = Decimal(str(raw))
+    if not ttl.is_finite() or ttl < MIN_TTL:
+        raise PreviewTokenError(
+            "PREVIEW_TTL_INVALID",
+            422,
+            f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒",
+        )
+    if ttl > MAX_TTL:
+        raise PreviewTokenError(
+            "PREVIEW_TTL_TOO_LONG",
+            422,
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟整），超过 30 分钟一律拒绝",
+        )
+    return ttl
 
 
 @dataclass(frozen=True)
@@ -54,28 +78,11 @@ def sign_preview_token(
     site_id: uuid.UUID,
     version: int,
     issued_at: datetime,
-    ttl_seconds: int = 1800,
+    ttl_seconds: object = MAX_TTL_SECONDS,
 ) -> tuple[str, datetime]:
-    """签发只读单页的预览令牌，返回 (token, 过期时间)。"""
-    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
-        raise PreviewTokenError(
-            "PREVIEW_TTL_INVALID",
-            422,
-            "预览令牌有效期必须是整数秒",
-        )
-    if ttl_seconds < MIN_TTL_SECONDS:
-        raise PreviewTokenError(
-            "PREVIEW_TTL_INVALID",
-            422,
-            f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒",
-        )
-    if ttl_seconds > MAX_TTL_SECONDS:
-        raise PreviewTokenError(
-            "PREVIEW_TTL_TOO_LONG",
-            422,
-            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
-        )
-    expires_at = issued_at + timedelta(seconds=ttl_seconds)
+    """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。"""
+    ttl = parse_ttl_seconds(ttl_seconds)
+    expires_at = issued_at + timedelta(seconds=float(ttl))
     payload = {
         "v": 1,
         "pid": str(page_id),

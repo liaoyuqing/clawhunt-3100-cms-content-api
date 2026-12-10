@@ -38,7 +38,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌有效期，默认 1800（30 分钟整），取值闭区间 [1, 1800] 秒 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1800（30 分钟整），取值闭区间 [1, 1800] 秒 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -140,17 +140,19 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是无歧义的闭区间 **[1, 1800] 秒（含两端）**：
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是闭区间 **[1, 1800] 秒（含两端，允许小数秒）**，
+用 `Decimal(str(value))` 精确比较，**严格大于 1800 秒才拒绝**——1800 秒等于 30 分钟，不算「超过」，因此默认值与上界同为 1800。
 
-- **1800 秒 = 30 分钟整，允许**；**1799 秒允许**；**1801 秒（超过 30 分钟 1 秒）拒绝**，返回
-  `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。默认值就是 1800，签发后
-  `expires_at - issued_at` 恒等于 1800 秒，可在响应里直接核对。
+| `ttl_seconds` | 结果 |
+| --- | --- |
+| 0.5 / 0 / 负数 / 非数字（字符串、布尔、null） | `422 PREVIEW_TTL_INVALID` |
+| 1 / 1799.9 / 1800 | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
+| 1800.5 / 1801 / 3600 | `422 PREVIEW_TTL_TOO_LONG`，不返回令牌 |
+
+- 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
+  `minimum: 1`、`maximum: 1800`、`type: number`。
 - 业务理由：预览给未登录的评审/运营看未发布草稿，够一轮评审即可，所以默认 30 分钟整并在到期即失效；
-  下界 1 秒用于短时演示与「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
-- 请求体可带 `ttl_seconds`，缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
-  `minimum: 1`、`maximum: 1800`。
-- 有效期不是 [1, 1800] 内的整数秒（0、负数、小数、字符串、布尔）：`422 PREVIEW_TTL_INVALID`，
-  回显 `requested_ttl_seconds` 与 `min_ttl_seconds=1`、`max_ttl_seconds=1800`
+  下界 1 秒与小数秒用于短时演示和「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
@@ -201,7 +203,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 422 | `MEDIA_NOT_FOUND` | 区块引用的素材不存在或不属于该站点 |
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
-| 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 不在 [1, 1800] 内或不是整数 |
+| 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
 | 422 | `PREVIEW_TTL_TOO_LONG` | `ttl_seconds` 超过 1800 秒（超过 30 分钟） |
 
 ## 测试

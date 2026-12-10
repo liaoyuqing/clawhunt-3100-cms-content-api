@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from ..errors import api_error
-from ..preview import MAX_TTL_SECONDS, MIN_TTL_SECONDS, sign_preview_token
+from ..preview import MAX_TTL_SECONDS, MIN_TTL_SECONDS, PreviewTokenError, parse_ttl_seconds, sign_preview_token
 from ..schemas import (
     ApproveOut,
     BlocksPut,
@@ -37,35 +37,21 @@ router = APIRouter(prefix="/api/site-admin", tags=["site-admin"])
 
 
 def _preview_ttl(raw: object) -> int:
-    """预览令牌有效期只接受 1..1800 的整数秒，其它一律 422。"""
-    if isinstance(raw, bool) or not isinstance(raw, int):
+    """预览令牌有效期按闭区间 [1, 1800] 秒校验，允许小数秒；越界或非数字一律 422。"""
+    try:
+        ttl = parse_ttl_seconds(raw)
+    except PreviewTokenError as exc:
         raise api_error(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "PREVIEW_TTL_INVALID",
-            f"预览令牌有效期必须是 {MIN_TTL_SECONDS} 到 {MAX_TTL_SECONDS} 之间的整数秒",
+            exc.code,
+            exc.message,
             requested_ttl_seconds=raw,
             min_ttl_seconds=MIN_TTL_SECONDS,
             max_ttl_seconds=MAX_TTL_SECONDS,
-        )
-    if raw < MIN_TTL_SECONDS:
-        raise api_error(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "PREVIEW_TTL_INVALID",
-            f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒",
-            requested_ttl_seconds=raw,
-            min_ttl_seconds=MIN_TTL_SECONDS,
-            max_ttl_seconds=MAX_TTL_SECONDS,
-        )
-    if raw > MAX_TTL_SECONDS:
-        raise api_error(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "PREVIEW_TTL_TOO_LONG",
-            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟整），超过 30 分钟一律拒绝",
-            requested_ttl_seconds=raw,
-            min_ttl_seconds=MIN_TTL_SECONDS,
-            max_ttl_seconds=MAX_TTL_SECONDS,
-        )
-    return raw
+        ) from exc
+    if ttl == ttl.to_integral_value():
+        return int(ttl)
+    return ttl
 
 
 @router.get("/pages", response_model=list[PageSummaryOut])
@@ -235,7 +221,7 @@ def issue_preview_token(
         site_id=page.site_id,
         version=page.version,
         issued_at=now,
-        ttl_seconds=ttl_seconds,
+        ttl_seconds=float(ttl_seconds),
     )
     return PreviewTokenOut(
         page_id=page.id,

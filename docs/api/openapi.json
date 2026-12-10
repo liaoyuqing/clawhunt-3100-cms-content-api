@@ -918,10 +918,11 @@
         "properties": {
           "ttl_seconds": {
             "default": 1800,
-            "description": "闭区间 [1, 1800] 秒，含端点：1800 秒（30 分钟整）允许，超过 1800 秒返回 422 PREVIEW_TTL_TOO_LONG，低于 1 秒或非整数返回 422 PREVIEW_TTL_INVALID",
+            "description": "闭区间 [1, 1800] 秒，含端点并允许小数秒：1800 秒（30 分钟整）等于 30 分钟，允许；严格大于 1800 秒返回 422 PREVIEW_TTL_TOO_LONG，低于 1 秒或不是数字返回 422 PREVIEW_TTL_INVALID",
             "maximum": 1800.0,
             "minimum": 1.0,
-            "title": "预览令牌有效期（秒）"
+            "title": "预览令牌有效期（秒）",
+            "type": "number"
           }
         },
         "title": "PreviewTokenIn",
@@ -954,7 +955,7 @@
           },
           "ttl_seconds": {
             "title": "Ttl Seconds",
-            "type": "integer"
+            "type": "number"
           }
         },
         "required": [

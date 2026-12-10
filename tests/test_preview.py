@@ -120,8 +120,8 @@ def test_preview_token_ttl_just_over_thirty_minutes_is_rejected(client):
     assert detail["max_ttl_seconds"] == 1800
 
 
-@pytest.mark.parametrize("ttl", [0, -5])
-def test_preview_token_ttl_below_one_second_is_rejected(client, ttl):
+@pytest.mark.parametrize("ttl", [0, -5, 0.5, 0.999])
+def test_preview_ttl_below_one_rejected(client, ttl):
     page = S.create_page(client)
     rejected = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
@@ -136,7 +136,50 @@ def test_preview_token_ttl_below_one_second_is_rejected(client, ttl):
     assert detail["max_ttl_seconds"] == 1800
 
 
-@pytest.mark.parametrize("ttl", ["1800", "abc", 12.5, True])
+def test_preview_ttl_1800_accepted_1800_5_rejected(client):
+    """30 分钟整（1800）等于不是超过，必须签发；1800.5 超过 30 分钟，必须 422 TOO_LONG。"""
+    page = S.create_page(client)
+    accepted = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": 1800},
+        headers=S.auth(S.ADMIN),
+    )
+    assert accepted.status_code == 200
+    body = accepted.json()
+    assert body["ttl_seconds"] == 1800
+    assert (datetime.fromisoformat(body["expires_at"]) - datetime.fromisoformat(body["issued_at"])).total_seconds() == 1800
+
+    rejected = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": 1800.5},
+        headers=S.auth(S.ADMIN),
+    )
+    assert rejected.status_code == 422
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
+    assert detail["requested_ttl_seconds"] == 1800.5
+    assert detail["max_ttl_seconds"] == 1800
+    assert "token" not in rejected.text
+
+
+@pytest.mark.parametrize("ttl,expected", [(1, 1), (1799.9, 1799.9), (1800, 1800)])
+def test_preview_ttl_accepts_fractional_seconds(client, ttl, expected):
+    """[1, 1800] 闭区间内的小数秒一律签发，exp - iat 等于请求的 ttl。"""
+    page = S.create_page(client)
+    issued = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": ttl},
+        headers=S.auth(S.ADMIN),
+    )
+    assert issued.status_code == 200
+    body = issued.json()
+    assert body["ttl_seconds"] == expected
+    delta = (datetime.fromisoformat(body["expires_at"]) - datetime.fromisoformat(body["issued_at"])).total_seconds()
+    assert delta == expected
+    assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
+
+
+@pytest.mark.parametrize("ttl", ["1800", "abc", None, True])
 def test_preview_token_ttl_non_integer_is_rejected(client, ttl):
     page = S.create_page(client)
     rejected = client.post(
