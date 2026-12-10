@@ -38,7 +38,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1800（30 分钟整），取值闭区间 [1, 1800] 秒 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1800（恰好 30 分钟）；实现为 `ttl > 1800` 才拒绝 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -84,7 +84,7 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：`81 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
+   预期：`90 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
 
@@ -128,7 +128,20 @@ draft/published --archive--> archived   （published 归档时一并下线）
   并回传 `current_version`，客户端据此合并后重试。
 - 已发布页面不能直接改内容，必须 `rollback` 到目标版本生成新草稿，再走提交与审核。
 - 线上内容由 `live_version` + `live_snapshot` 保存；`approve` 时把新版本写入 `site_page_revision` 并切换线上。
-- `rollback` 只复制内容到工作区并置为 `draft`，不动 `live_version` / `live_snapshot`，所以审核通过前线上不变。
+
+### version 与 revision 的关系
+
+| 概念 | 含义 | 推进时机 |
+| --- | --- | --- |
+| `page.version` | 页面级单调计数器，同时充当乐观锁版本号 | 每次成功写操作 +1（新建=1；改标题/存区块/提交/驳回/审核通过/回滚/归档都 +1） |
+| `site_page_revision(version)` | **已发布**内容的快照，`UNIQUE(page_id, version)` | 只在 `approve` 时追加一行，版本号取 `page.version + 1` |
+
+- `rollback/{version}` 的 `version` 只按 `site_page_revision` 查：该表只存已发布版本，所以入参**只会命中已发布版本**，
+  草稿（含被驳回、提交中的草稿）从不进入该表；命中不到一律 `404 REVISION_NOT_FOUND`，并回显
+  `version` 与 `published_versions`（已发布版本列表，可能为空数组），绝不回退到草稿内容。
+- `rollback` 的写入只有工作区：读该版本快照 → 替换区块 → `page.status = draft`、`page.version + 1`，
+  响应里返回新的 `version`；`live_version` / `live_snapshot` 不动，因此审核通过前线上内容不变。
+- `GET /pages/{id}/revisions` 只列已发布版本（倒序），`is_live=true` 标出当前线上那一行。
 
 ## 区块
 
@@ -140,8 +153,9 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是闭区间 **[1, 1800] 秒（含两端，允许小数秒）**，
-用 `Decimal(str(value))` 精确比较，**严格大于 1800 秒才拒绝**——1800 秒等于 30 分钟，不算「超过」，因此默认值与上界同为 1800。
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是 **[1, 1800] 秒（允许小数秒）**：
+用 `Decimal(str(value))` 精确比较，实现是 `ttl > 1800` 才拒绝——AC3 原文是「签发超过 30 分钟的预览令牌被拒绝」，
+1800 秒恰好等于 30 分钟、不算超过，故允许，默认值也取 1800；`1801` 才落入拒绝分支。
 
 | `ttl_seconds` | 结果 |
 | --- | --- |
@@ -196,7 +210,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
-| 404 | `PAGE_NOT_FOUND` / `REVISION_NOT_FOUND` | 页面或历史版本不存在（或属于其他组织，按不存在处理） |
+| 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
+| 404 | `REVISION_NOT_FOUND` | rollback 的目标 version 不是已发布版本（`detail.version` + `detail.published_versions`） |
 | 409 | `VERSION_CONFLICT` | 乐观锁冲突：请求体 `version` 与当前版本不一致（`detail.current_version`） |
 | 409 | `INVALID_STATE` | 版本一致但当前状态不允许该操作（`detail.current_status`），如对 draft 直接 approve、重复重新生成 |
 | 409 | `SLUG_TAKEN` | 同站点内 slug 已被占用 |
@@ -204,7 +219,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
 | 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
-| 422 | `PREVIEW_TTL_TOO_LONG` | `ttl_seconds` 超过 1800 秒（超过 30 分钟） |
+| 422 | `PREVIEW_TTL_TOO_LONG` | `ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝） |
 
 ## 测试
 
@@ -219,6 +234,16 @@ python -m pytest -q
 
 套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema、跑迁移、用例结束后 `DROP SCHEMA ... CASCADE`，
 不会碰默认 schema 的任何表。覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
+
+与 version / revision 语义直接相关的用例：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_rollback_rejects_unknown_version_404` | 目标 version 未发布（草稿号或超前号）→ 404 `REVISION_NOT_FOUND`，`published_versions` 回显 |
+| `test_rollback_creates_draft_and_keeps_live_content` | 回滚后 `status=draft`、`version+1`，线上 GET 与回滚前逐字段相等 |
+| `test_rollback_then_publish_bumps_version_and_appends_revision` | 回滚→提交→审核后 revision 数 +1、version 单调递增、线上切到新版本 |
+| `test_rollback_after_publish_restores_older_copy` | 回滚到更早的已发布版本，线上仍是当前已发布内容 |
+| `test_rollback_with_stale_version_is_409` | rollback 同样受乐观锁保护，陈旧 version → 409 `VERSION_CONFLICT` |
 
 ## 端到端冒烟
 

@@ -128,3 +128,79 @@ def test_rollback_restores_media_reference(client):
     assert draft["blocks"][0]["payload"]["background_media_id"] == media["id"]
     listed = client.get(f"/api/site-admin/media?site_id={S.SITE_ID}", headers=S.auth()).json()
     assert listed[0]["usage_count"] >= 1
+
+def test_rollback_rejects_unknown_version_404(client):
+    """rollback/{version} 只认已发布快照；草稿阶段推进过的 version 号不是发布版本，必须 404。"""
+    page = S.create_page(client)
+    draft_only_version = page["version"]
+    response = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{draft_only_version}",
+        json={"version": page["version"]},
+        headers=S.auth(),
+    )
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["code"] == "REVISION_NOT_FOUND"
+    assert detail["version"] == draft_only_version
+    assert detail["published_versions"] == []
+    published = S.publish_page(client, page)["page"]
+    response = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{published['version'] + 7}",
+        json={"version": published["version"]},
+        headers=S.auth(),
+    )
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["code"] == "REVISION_NOT_FOUND"
+    assert detail["published_versions"] == [published["live_version"]]
+
+
+def test_rollback_creates_draft_and_keeps_live_content(client):
+    """回滚只改工作区：page.status=draft、page.version+1，线上 GET 仍是旧已发布内容。"""
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("第一版")]).json()
+    page = S.submit_page(client, page)
+    first = S.approve_page(client, page)["page"]
+    live_before = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    response = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{first['live_version']}",
+        json={"version": first["version"]},
+        headers=S.auth(),
+    )
+    assert response.status_code == 200
+    draft = response.json()
+    assert draft["status"] == "draft"
+    assert draft["version"] == first["version"] + 1
+    assert draft["live_version"] == first["live_version"]
+    live_after = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live_after == live_before
+    assert live_after["version"] == first["live_version"]
+    assert live_after["blocks"][0]["payload"]["heading"] == "第一版"
+    revisions = client.get(f"/api/site-admin/pages/{page['id']}/revisions", headers=S.auth()).json()
+    assert [item["version"] for item in revisions] == [first["live_version"]]
+
+
+def test_rollback_then_publish_bumps_version_and_appends_revision(client):
+    """回滚 → 提交 → 审核通过后：revision 数 +1、page.version 单调连续递增、线上切到新版本。"""
+    first, second = _publish_twice(client)
+    page_id = second["id"]
+    before = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=S.auth()).json()
+    rolled = client.post(
+        f"/api/site-admin/pages/{page_id}/rollback/{first['live_version']}",
+        json={"version": second["version"]},
+        headers=S.auth(),
+    ).json()
+    assert rolled["status"] == "draft"
+    assert rolled["version"] == second["version"] + 1
+    published = S.publish_page(client, rolled)["page"]
+    assert published["version"] == rolled["version"] + 2
+    assert published["live_version"] == published["version"]
+    after = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=S.auth()).json()
+    assert len(after) == len(before) + 1
+    versions = sorted(item["version"] for item in after)
+    assert versions == [first["live_version"], second["live_version"], published["live_version"]]
+    assert [item["is_live"] for item in after] == [False, False, False]
+    assert client.get(f"/api/site-admin/pages/{page_id}", headers=S.auth()).json()["live_version"] == published["live_version"]
+    live = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live["version"] == published["live_version"]
+    assert live["blocks"][0]["payload"]["heading"] == "第一版"

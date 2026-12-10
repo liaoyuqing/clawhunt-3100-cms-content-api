@@ -147,18 +147,38 @@ def archive(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
     return page
 
 
-def _resolve_snapshot(session: Session, page: SitePage, target_version: int) -> tuple[str, dict]:
+def _resolve_snapshot(session: Session, page: SitePage, target_version: int) -> dict:
+    """只按 site_page_revision 取快照：该表只存已发布版本，未发布的草稿从不进入。
+
+    version 是页面级单调计数器，每次成功发布时 +1；草稿编辑、提交、驳回、回滚也会推进它。
+    因此 request 里的 target_version 必须命中一条已发布记录，否则一律 404，绝不回退到草稿。
+    """
     row = session.execute(
         select(SitePageRevision).where(
             SitePageRevision.page_id == page.id,
             SitePageRevision.version == target_version,
         )
     ).scalar_one_or_none()
-    if row is not None:
-        return "revision", {"title": row.title, "summary": row.summary, "blocks": row.blocks}
-    if page.live_version == target_version and page.live_snapshot:
-        return "live", page.live_snapshot
-    raise api_error(404, "REVISION_NOT_FOUND", f"页面不存在版本 {target_version} 的快照", version=target_version)
+    if row is None:
+        raise api_error(
+            404,
+            "REVISION_NOT_FOUND",
+            f"页面不存在版本 {target_version} 的已发布快照",
+            version=target_version,
+            published_versions=[item.version for item in published_versions(session, page)],
+        )
+    return {"title": row.title, "summary": row.summary, "blocks": row.blocks}
+
+
+def published_versions(session: Session, page: SitePage) -> list[SitePageRevision]:
+    """已发布版本列表（site_page_revision 按 version 倒序），供 /revisions 与 404 回显使用。"""
+    return list(
+        session.execute(
+            select(SitePageRevision)
+            .where(SitePageRevision.page_id == page.id)
+            .order_by(SitePageRevision.version.desc())
+        ).scalars()
+    )
 
 
 def rollback(
@@ -173,7 +193,7 @@ def rollback(
     guard_version(page, body.version)
     if page.status == "archived":
         raise api_error(409, "INVALID_STATE", "已归档的页面不能回滚", current_status=page.status)
-    source, snapshot = _resolve_snapshot(session, page, target_version)
+    snapshot = _resolve_snapshot(session, page, target_version)
     current = load_blocks(session, page.id)
     before = media_counts(current)
     for row in current:
@@ -212,36 +232,10 @@ def rollback(
 
 def list_revisions(session: Session, staff: StaffPrincipal, page_id: uuid.UUID):
     page = get_page(session, staff, page_id)
-    rows = list(
-        session.execute(
-            select(SitePageRevision)
-            .where(SitePageRevision.page_id == page.id)
-            .order_by(SitePageRevision.version.desc())
-        ).scalars()
-    )
-    result = [revision_out(row, is_live=False) for row in rows]
-    if page.live_version is not None and not any(row.version == page.live_version for row in rows):
-        result.append(
-            revision_out(
-                _LiveView(page, page.live_snapshot or {}),
-                is_live=True,
-            )
-        )
-    return sorted(result, key=lambda item: item.version, reverse=True)
-
-
-class _LiveView:
-    """把 site_page 上的线上快照包装成 revision 行，便于统一序列化。"""
-
-    def __init__(self, page: SitePage, snapshot: dict) -> None:
-        self.version = page.live_version or 0
-        self.source = "publish"
-        self.note = "当前线上版本"
-        self.title = snapshot.get("title") or page.title
-        self.summary = snapshot.get("summary")
-        self.blocks = snapshot.get("blocks", [])
-        self.published_at = page.published_at
-        self.created_at = page.published_at or page.created_at
+    rows = published_versions(session, page)
+    # /revisions 只列已发布版本：site_page_revision 每发布一次追加一行，草稿不落这张表；
+    # 线上是否等于某行由 page.live_version 判断，不影响 source（仍为 publish）。
+    return [revision_out(row, is_live=False) for row in rows]
 
 
 def live_content(page: SitePage) -> dict:

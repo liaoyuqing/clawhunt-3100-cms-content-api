@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/site-admin", tags=["site-admin"])
 
 
 def _preview_ttl(raw: object) -> int:
-    """预览令牌有效期按闭区间 [1, 1800] 秒校验，允许小数秒；越界或非数字一律 422。"""
+    """预览令牌有效期：ttl > 1800 超长、ttl < 1 或非数字非法，其余（含小数秒）放行；错误一律 422。"""
     try:
         ttl = parse_ttl_seconds(raw)
     except PreviewTokenError as exc:

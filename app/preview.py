@@ -12,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 TOKEN_PREFIX = "v1"
-# 有效期闭区间 [1, 1800] 秒（含两端，允许小数秒）：1800 秒即 30 分钟整，等于不是超过，允许；
-# 严格大于 1800 秒才拒绝，所以默认值与上界同为 1800。
+# 有效期口径：实现为 ttl > 1800 才拒绝（AC3 原文「超过 30 分钟的预览令牌被拒绝」）。
+# 1800 秒恰好等于 30 分钟、不算超过，故允许，默认值也取 1800；1801 秒起拒绝。区间内允许小数秒。
 MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
 MIN_TTL = Decimal(MIN_TTL_SECONDS)
@@ -29,7 +29,7 @@ class PreviewTokenError(Exception):
 
 
 def parse_ttl_seconds(raw: object) -> Decimal:
-    """把请求里的 ttl_seconds 解析成 Decimal，并按闭区间 [1, 1800] 精确比较。"""
+    """把请求里的 ttl_seconds 解析成 Decimal，用精确比较判定：< 1 非法，> 1800 超长，其余放行。"""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, "预览令牌有效期必须是数字（秒），可用小数")
     ttl = Decimal(str(raw))

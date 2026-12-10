@@ -270,9 +270,9 @@ class PreviewTokenIn(StrictModel):
         default=MAX_TTL_SECONDS,
         title="预览令牌有效期（秒）",
         description=(
-            f"闭区间 [{MIN_TTL_SECONDS}, {MAX_TTL_SECONDS}] 秒，含端点并允许小数秒：{MAX_TTL_SECONDS} 秒"
-            f"（30 分钟整）等于 30 分钟，允许；严格大于 {MAX_TTL_SECONDS} 秒返回 422 PREVIEW_TTL_TOO_LONG，"
-            f"低于 {MIN_TTL_SECONDS} 秒或不是数字返回 422 PREVIEW_TTL_INVALID"
+            f"实现为 ttl > {MAX_TTL_SECONDS} 才拒绝（AC3 原文：签发超过 30 分钟的预览令牌被拒绝）：{MAX_TTL_SECONDS} 秒"
+            f"恰好等于 30 分钟、不算超过，故允许，也是默认值；{MAX_TTL_SECONDS + 1} 秒起返回 422 PREVIEW_TTL_TOO_LONG，"
+            f"低于 {MIN_TTL_SECONDS} 秒或不是数字返回 422 PREVIEW_TTL_INVALID，区间内允许小数秒"
         ),
         json_schema_extra={"minimum": MIN_TTL_SECONDS, "maximum": MAX_TTL_SECONDS, "type": "number"},
     )
