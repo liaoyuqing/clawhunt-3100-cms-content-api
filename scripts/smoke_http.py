@@ -6,7 +6,7 @@
   3. 用 SMOKE_HOST 的回环地址起 uvicorn（等价于 python -m uvicorn app.main:app），
      另起一个进程内 webhook 接收器并把它注入 SITE_REVALIDATE_URL；
   4. 依次跑 14 项断言，全部通过打印 SMOKE RESULT: PASS；
-  5. 结束后 DROP SCHEMA ... CASCADE，不碰默认 schema。
+  5. 结束后先 DROP TABLE 清空该 schema，再 DROP SCHEMA（不带级联），不碰默认 schema。
 
 必填环境变量（只给键名，值由运行时注入）：
   DATABASE_URL            可写 PostgreSQL 16 连接串
@@ -123,10 +123,18 @@ def prepare_schema(url: str, schema: str) -> None:
     command.upgrade(config, "head")
 
 
+TABLES = (
+    "site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media, alembic_version"
+)
+
+
 def drop_schema(url: str, schema: str) -> None:
+    """先 DROP TABLE 清空本 schema 的表，再 DROP SCHEMA（不带 CASCADE）。"""
     admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    qualified = TABLES.replace(", ", f", {schema}.")
     with admin.connect() as conn:
-        conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        conn.execute(text(f"DROP TABLE IF EXISTS {schema}.{qualified}"))
+        conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}"'))
     admin.dispose()
 
 
@@ -179,14 +187,14 @@ def main() -> int:
     client = httpx.Client(base_url=f"{base}:{port}", timeout=10)
 
     try:
-        check("健康检查 /healthz", client.get("/healthz").status_code == 200)
+        check("health check /healthz", client.get("/healthz").status_code == 200)
 
         media = client.post(
             "/api/site-admin/media",
             json={"site_id": str(SITE_ID), "media_key": "membership-hero", "kind": "image", "title": "首屏主图"},
             headers=auth(ADMIN),
         )
-        check("创建媒体素材", media.status_code == 201, f"HTTP {media.status_code}")
+        check("create media asset", media.status_code == 201, f"HTTP {media.status_code}")
         media_id = media.json()["id"]
 
         page = client.post(
@@ -195,7 +203,7 @@ def main() -> int:
             headers=auth(ADMIN),
         )
         check(
-            "创建页面（draft / v1）",
+            "create page (draft / v1)",
             page.status_code == 201 and page.json()["status"] == "draft" and page.json()["version"] == 1,
             f"HTTP {page.status_code}",
         )
@@ -212,7 +220,7 @@ def main() -> int:
             },
             headers=auth(ADMIN),
         )
-        check("保存区块（v2）", blocks.status_code == 200 and blocks.json()["version"] == 2, f"HTTP {blocks.status_code}")
+        check("save blocks (v2)", blocks.status_code == 200 and blocks.json()["version"] == 2, f"HTTP {blocks.status_code}")
 
         stale = client.put(
             f"/api/site-admin/pages/{page_id}/blocks",
@@ -220,7 +228,7 @@ def main() -> int:
             headers=auth(ADMIN),
         )
         check(
-            "落后版本保存被拒（409）",
+            "stale version rejected (409)",
             stale.status_code == 409 and stale.json()["detail"]["code"] == "VERSION_CONFLICT",
             f"HTTP {stale.status_code} {stale.json()['detail']['code']}",
         )
@@ -231,7 +239,7 @@ def main() -> int:
             headers=auth(PUBLISHER),
         )
         check(
-            "草稿直接审核通过被拒（409）",
+            "approve draft rejected (409)",
             draft_approve.status_code == 409 and draft_approve.json()["detail"]["code"] == "INVALID_STATE",
             f"HTTP {draft_approve.status_code} {draft_approve.json()['detail']['code']}",
         )
@@ -241,7 +249,7 @@ def main() -> int:
             json={"version": 2},
             headers=auth(EDITOR),
         )
-        check("提交审核（in_review / v3）", submitted.status_code == 200 and submitted.json()["status"] == "in_review", f"HTTP {submitted.status_code}")
+        check("submit for review (in_review / v3)", submitted.status_code == 200 and submitted.json()["status"] == "in_review", f"HTTP {submitted.status_code}")
 
         approved = client.post(
             f"/api/site-admin/pages/{page_id}/approve",
@@ -250,14 +258,14 @@ def main() -> int:
         )
         approved_body = approved.json()
         check(
-            "审核通过并发布（v4）",
+            "approve and publish (v4)",
             approved.status_code == 200
             and approved_body["page"]["status"] == "published"
             and approved_body["page"]["live_version"] == approved_body["page"]["version"],
             f"HTTP {approved.status_code} live_version={approved_body['page']['live_version']}",
         )
         check(
-            "webhook 收到页面路径",
+            "webhook received page path",
             len(WebhookReceiver.calls) == 1
             and WebhookReceiver.calls[0]["body"]["paths"] == ["/pages/membership"]
             and WebhookReceiver.calls[0]["signature_ok"],
@@ -265,7 +273,7 @@ def main() -> int:
         )
 
         live = client.get(f"/api/site-pages/{SITE_ID}/membership")
-        check("线上页面可读", live.status_code == 200 and live.json()["title"] == "会员空间", f"HTTP {live.status_code} version={live.json()['version']}")
+        check("live page readable", live.status_code == 200 and live.json()["title"] == "会员空间", f"HTTP {live.status_code} version={live.json()['version']}")
 
         token_response = client.post(
             f"/api/site-admin/pages/{page_id}/preview-token",
@@ -274,10 +282,14 @@ def main() -> int:
         )
         token_body = token_response.json()
         preview = client.get(f"/api/site-preview/{page_id}?token={token_body['token']}")
+        preview_body = preview.json() if preview.status_code == 200 else {}
         check(
-            "预览令牌可读草稿视图",
-            token_response.status_code == 200 and preview.status_code == 200 and preview.json()["is_preview"] is True,
-            f"ttl={token_body['ttl_seconds']}s HTTP {preview.status_code}",
+            "preview token reads draft (no version key)",
+            token_response.status_code == 200
+            and preview.status_code == 200
+            and preview_body.get("is_preview") is True
+            and "version" not in preview_body,
+            f"ttl={token_body['ttl_seconds']}s HTTP {preview.status_code} keys={sorted(preview_body)}",
         )
 
         rolled = client.post(
@@ -287,7 +299,7 @@ def main() -> int:
         )
         after_live = client.get(f"/api/site-pages/{SITE_ID}/membership").json()
         check(
-            "回滚生成新草稿且线上不变",
+            "rollback creates draft, live unchanged",
             rolled.status_code == 200
             and rolled.json()["status"] == "draft"
             and rolled.json()["live_version"] == 4
@@ -306,7 +318,7 @@ def main() -> int:
             headers=auth(PUBLISHER),
         )
         check(
-            "再次发布后 webhook 再次收到同一路径",
+            "republish triggers webhook again",
             republished.status_code == 200
             and len(WebhookReceiver.calls) == 2
             and WebhookReceiver.calls[1]["body"]["paths"] == ["/pages/membership"],
@@ -315,7 +327,7 @@ def main() -> int:
 
         revisions = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=auth(ADMIN))
         versions = [item["version"] for item in revisions.json()]
-        check("版本列表包含两次发布", revisions.status_code == 200 and 4 in versions and 7 in versions, f"versions={versions}")
+        check("revisions list contains both publishes", revisions.status_code == 200 and 4 in versions and 7 in versions, f"versions={versions}")
     finally:
         client.close()
         server.should_exit = True

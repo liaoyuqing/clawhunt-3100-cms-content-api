@@ -24,8 +24,9 @@ from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.security import StubStaffDirectory  # noqa: E402
 
+# 迁移建的五张业务表 + alembic 自己的版本表；漏掉任何一张，DROP SCHEMA 就会因依赖而失败。
 TABLES = (
-    "site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media"
+    "site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media, alembic_version"
 )
 
 
@@ -46,8 +47,10 @@ def database():
     engine = create_engine(url, connect_args={"options": f"-csearch_path={schema},public"})
     yield {"url": url, "schema": schema, "engine": engine}
     engine.dispose()
+    # 先 DROP TABLE 清掉本 schema 的全部表，再 DROP SCHEMA（不级联），确认 schema 是空的。
     with admin.connect() as conn:
-        conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        conn.execute(text(f'DROP TABLE IF EXISTS {schema}.{TABLES.replace(", ", f", {schema}.")}'))
+        conn.execute(text(f'DROP SCHEMA "{schema}"'))
     admin.dispose()
 
 

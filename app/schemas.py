@@ -301,13 +301,18 @@ class LivePageOut(BaseModel):
 
 
 class PreviewPageOut(BaseModel):
+    """未登录侧可见的预览页视图：不暴露内部乐观锁版本号 version。
+
+    预览内容取自工作区（草稿或线上），版本校验只在服务端用签名 payload 里的 version 做，
+    响应体只回 slug 与区块摘要，避免把 site_page 的内部计数器泄露给未登录访问者。
+    """
+
     page_id: uuid.UUID
     site_id: uuid.UUID
     slug: str
     title: str
     summary: str | None
     status: str
-    version: int
     blocks: list[SnapshotBlockOut]
     is_preview: bool = True
 

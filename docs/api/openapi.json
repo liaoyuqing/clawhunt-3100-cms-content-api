@@ -29,7 +29,6 @@
             "type": "string"
           },
           "payload": {
-            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -850,6 +849,7 @@
         "type": "object"
       },
       "PreviewPageOut": {
+        "description": "未登录侧可见的预览页视图：不暴露内部乐观锁版本号 version。\n\n预览内容取自工作区（草稿或线上），版本校验只在服务端用签名 payload 里的 version 做，\n响应体只回 slug 与区块摘要，避免把 site_page 的内部计数器泄露给未登录访问者。",
         "properties": {
           "blocks": {
             "items": {
@@ -895,10 +895,6 @@
           "title": {
             "title": "Title",
             "type": "string"
-          },
-          "version": {
-            "title": "Version",
-            "type": "integer"
           }
         },
         "required": [
@@ -908,7 +904,6 @@
           "title",
           "summary",
           "status",
-          "version",
           "blocks"
         ],
         "title": "PreviewPageOut",
@@ -1153,7 +1148,6 @@
             "type": "string"
           },
           "payload": {
-            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -1199,13 +1193,6 @@
       },
       "ValidationError": {
         "properties": {
-          "ctx": {
-            "title": "Context",
-            "type": "object"
-          },
-          "input": {
-            "title": "Input"
-          },
           "loc": {
             "items": {
               "anyOf": [

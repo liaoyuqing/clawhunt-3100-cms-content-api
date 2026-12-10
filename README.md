@@ -75,18 +75,33 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
 
 在仓库根目录按顺序执行；激活命令 POSIX 用 `. .venv/bin/activate`、PowerShell 用 `.venv\Scripts\Activate.ps1`，
 不激活则每条命令前加 `.venv/bin/python`（POSIX）或 `.venv\Scripts\python.exe`（PowerShell）。
+第 0–4 步也可一条命令跑完：`bash scripts/reproduce.sh <测试库> <主机> <端口> [用户名]`，或
+`powershell -File scripts/reproduce.ps1 -Database <测试库> -HostName <主机> -Port <端口> [-User <用户名>]`
+（PS 5.1 用 `powershell`，7+ 用 `pwsh`；口令读 `PGPASSWORD`，未设置时交互输入；任一步失败立即以退出码 1 中止，用法错退出码 2）。
+脚本先查 `pg_database` 再建库，所以重复执行安全；机器上没有 `psql`/`createdb` 时第 0 步自动改用 psycopg 建库。
 
+0. 建一个空数据库（测试与冒烟都用它，但**不碰** public schema）：
+   `createdb -h <主机> -p <端口> -U <用户> <测试库>`，或等价地
+   `psql -h <主机> -p <端口> -U <用户> -d postgres -c "CREATE DATABASE <测试库>"`；
+   没装 PostgreSQL 客户端时用 Python 一条搞定（本项目依赖里已有 psycopg）：
+   `python -c "import psycopg;psycopg.connect(host='<主机>',port=<端口>,user='<用户>',dbname='postgres',password=...,autocommit=True).execute('CREATE DATABASE <测试库>')"`。
+   口令：POSIX `export PGPASSWORD=...` / PowerShell `$env:PGPASSWORD = "..."`。
+   预期：命令退出码 0，查 `SELECT datname FROM pg_database` 能看到该库；重复执行会因库已存在而报错，脚本版会先查再建。
 1. 安装依赖：`python -m pip install -r requirements-dev.txt`
    预期：`Successfully installed ...`，退出码 0。
-2. 设置测试库连接串（一次性 schema 由测试自己建）：
-   POSIX `export TEST_DATABASE_URL=...`，PowerShell `$env:TEST_DATABASE_URL = "..."`。
-3. 建表：`alembic upgrade head`
+2. 设置连接串：POSIX `export TEST_DATABASE_URL=postgresql+psycopg://<用户>@<主机>:<端口>/<测试库>`
+   （PowerShell 等价写法 `$env:TEST_DATABASE_URL = "postgresql+psycopg://<用户>@<主机>:<端口>/<测试库>"`）；
+   口令走 `PGPASSWORD`，不写进连接串。
+3. 建表：`alembic upgrade head`（用第 2 步的连接串，写 `DATABASE_URL` 同值）
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：`90 passed`（进度行 `[100%]`），退出码 0；套件结束自动 `DROP SCHEMA ... CASCADE`。
+   预期：`91 passed`（进度行 `[100%]`），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
+   **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
+   步骤名与响应摘要均为 ASCII（如 `[PASS] preview token reads draft (no version key)  keys=[...]`），便于在不同代码页的终端里对齐取证。
+   冒烟同样自建一次性 schema 并先 `DROP TABLE` 再 `DROP SCHEMA`（不带级联）。
 
 ## 接口
 
@@ -170,6 +185,10 @@ draft/published --archive--> archived   （published 归档时一并下线）
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
+- **校验端独立兜底**：签名与 exp 校验通过后，再判 `expires_at - issued_at > 1800s` → `401 PREVIEW_TOKEN_TOO_LONG`。
+  即使令牌来自别的构建、别的签发路径或密钥泄露，冷却期超过 30 分钟的一律不可用，所以 AC3 不只依赖签发接口的 `ttl_seconds`。
+  用例：`test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`（手工签名 1801 / 3600 / 86400 均 401）
+  与 `test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）。
 
 ## 发布后重新生成
 
@@ -208,6 +227,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 401 | `UNAUTHENTICATED` | 缺少或无法识别的 `X-Staff-Token` |
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
+| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何冷却期超过 30 分钟的令牌 |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
@@ -219,7 +239,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
 | 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
-| 422 | `PREVIEW_TTL_TOO_LONG` | `ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝） |
+| 422 | `PREVIEW_TTL_TOO_LONG` | 签发端：`ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝；`ttl_seconds` 是供测试触达拒绝分支的内部参数，产品默认固定 1800） |
 
 ## 测试
 

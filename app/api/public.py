@@ -76,6 +76,5 @@ def read_preview_page(
         title=page.title,
         summary=page.summary,
         status=page.status,
-        version=page.version,
         blocks=[SnapshotBlockOut(block_type=row.block_type, position=row.position, payload=row.payload) for row in blocks],
     )

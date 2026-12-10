@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.preview import sign_preview_token
+from app.preview import (
+    TOKEN_PREFIX,
+    _b64url_encode,
+    _sign,
+    sign_preview_token,
+)
 from tests import support as S
 
 
@@ -257,6 +262,46 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
 
+def _forge_token(page, issued_at, ttl_seconds):
+    """不经签发接口，直接用真实密钥按协议手工拼一个令牌（模拟旧构建或其它路径签出）。"""
+    import json
+
+    payload = {
+        "v": 1,
+        "pid": str(page["id"]),
+        "oid": str(S.ORG_ID),
+        "sid": str(S.SITE_ID),
+        "ver": int(page["version"]),
+        "iat": int(issued_at.timestamp()),
+        "exp": int((issued_at + timedelta(seconds=ttl_seconds)).timestamp()),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
+
+
+@pytest.mark.parametrize("ttl_seconds", [1801, 3600, 86400])
+def test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification(
+    client, clock, ttl_seconds
+):
+    """AC3 第二层：校验端对任何 exp-iat > 1800 的令牌一律 401，与签发入口无关。"""
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
+    token = _forge_token(page, clock(), ttl_seconds)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_TOO_LONG"
+
+
+def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
+    """边界不误伤：exp-iat 恰好 1800 的令牌仍可预览。"""
+    page = S.create_page(client)
+    token = _forge_token(page, clock(), 1800)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    assert preview.json()["page_id"] == page["id"]
+
+
 def test_preview_token_requires_permission(client):
     page = S.create_page(client)
     assert _issue(client, page, token=S.VIEWER).status_code == 403
@@ -271,3 +316,20 @@ def test_preview_endpoint_requires_token(client):
 def test_preview_token_issued_for_other_org_page_is_404(client):
     page = S.create_page(client)
     assert _issue(client, page, token=S.OTHER_ORG_ADMIN).status_code == 404
+def test_preview_response_does_not_expose_version(client):
+    """预览页在未登录侧渲染：响应体不得出现内部乐观锁 version。"""
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
+    token = _issue(client, page).json()["token"]
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    body = preview.json()
+    assert "version" not in body
+    assert set(body) == {"page_id", "site_id", "slug", "title", "summary", "status", "blocks", "is_preview"}
+    assert body["status"] == "draft"
+    assert body["blocks"][0]["payload"]["heading"] == "草稿首屏"
+    schema = client.get("/openapi.json").json()["components"]["schemas"]["PreviewPageOut"]
+    assert "version" not in schema["properties"]
+    # 员工侧详情仍保留 version（内部乐观锁照常使用）
+    detail = client.get(f"/api/site-admin/pages/{page['id']}", headers=S.auth()).json()
+    assert detail["version"] == page["version"]

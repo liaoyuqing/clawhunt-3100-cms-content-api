@@ -123,6 +123,14 @@ def verify_preview_token(secret: str, token: str, *, now: datetime) -> PreviewCl
         )
     except (ValueError, KeyError, TypeError) as exc:
         raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌内容不完整") from exc
+    # 校验端独立兜底：不论令牌由哪个构建签出，签发时长（exp - iat）超过 30 分钟一律拒绝，
+    # 使 AC3 不只依赖签发接口的 ttl 参数。
+    if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
+        raise PreviewTokenError(
+            "PREVIEW_TOKEN_TOO_LONG",
+            401,
+            f"预览令牌有效期超过 {MAX_TTL_SECONDS} 秒（30 分钟），拒绝使用",
+        )
     if now >= claims.expires_at:
         raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "预览令牌已过期")
     return claims
