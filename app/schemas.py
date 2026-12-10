@@ -9,6 +9,8 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .preview import MAX_TTL_SECONDS, MIN_TTL_SECONDS
+
 MAX_BLOCKS = 60
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _SCRIPT_RE = re.compile(r"<\s*script", re.IGNORECASE)
@@ -264,7 +266,16 @@ class PreviewTokenOut(BaseModel):
 
 
 class PreviewTokenIn(StrictModel):
-    ttl_seconds: Any = 1800
+    ttl_seconds: Any = Field(
+        default=MAX_TTL_SECONDS,
+        title="预览令牌有效期（秒）",
+        description=(
+            f"闭区间 [{MIN_TTL_SECONDS}, {MAX_TTL_SECONDS}] 秒，含端点：{MAX_TTL_SECONDS} 秒（30 分钟整）允许，"
+            f"超过 {MAX_TTL_SECONDS} 秒返回 422 PREVIEW_TTL_TOO_LONG，低于 {MIN_TTL_SECONDS} 秒或非整数返回 "
+            "422 PREVIEW_TTL_INVALID"
+        ),
+        json_schema_extra={"minimum": MIN_TTL_SECONDS, "maximum": MAX_TTL_SECONDS},
+    )
 
 
 class RevalidateReport(BaseModel):

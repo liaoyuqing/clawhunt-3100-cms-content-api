@@ -918,7 +918,10 @@
         "properties": {
           "ttl_seconds": {
             "default": 1800,
-            "title": "Ttl Seconds"
+            "description": "闭区间 [1, 1800] 秒，含端点：1800 秒（30 分钟整）允许，超过 1800 秒返回 422 PREVIEW_TTL_TOO_LONG，低于 1 秒或非整数返回 422 PREVIEW_TTL_INVALID",
+            "maximum": 1800.0,
+            "minimum": 1.0,
+            "title": "预览令牌有效期（秒）"
           }
         },
         "title": "PreviewTokenIn",

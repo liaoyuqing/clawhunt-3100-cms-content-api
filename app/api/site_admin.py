@@ -60,7 +60,7 @@ def _preview_ttl(raw: object) -> int:
         raise api_error(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "PREVIEW_TTL_TOO_LONG",
-            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟）",
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟整），超过 30 分钟一律拒绝",
             requested_ttl_seconds=raw,
             min_ttl_seconds=MIN_TTL_SECONDS,
             max_ttl_seconds=MAX_TTL_SECONDS,

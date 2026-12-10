@@ -123,11 +123,13 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。默认 30 分钟有效，有效期上限就是 30 分钟：
-请求体可带 `ttl_seconds`（1–1800，缺省取 `PREVIEW_TTL_SECONDS`），超过 1800 直接拒绝，返回
-`422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是无歧义的闭区间 **[1, 1800] 秒（含两端）**：
 
-- 有效期不是 1–1800 的整数秒（0、负数、小数、字符串、布尔）：`422 PREVIEW_TTL_INVALID`，
+- **1800 秒 = 30 分钟整，允许**；**1799 秒允许**；**1801 秒（超过 30 分钟 1 秒）拒绝**，返回
+  `422 PREVIEW_TTL_TOO_LONG`，不会签发更长时效的令牌。
+- 请求体可带 `ttl_seconds`，缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
+  `minimum: 1`、`maximum: 1800`。
+- 有效期不是 [1, 1800] 内的整数秒（0、负数、小数、字符串、布尔）：`422 PREVIEW_TTL_INVALID`，
   回显 `requested_ttl_seconds` 与 `min_ttl_seconds=1`、`max_ttl_seconds=1800`
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
@@ -162,6 +164,25 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ```
 
 请求体校验失败统一为 `422 VALIDATION_ERROR`，`detail.errors` 给出字段路径与原因。
+
+## 错误码表
+
+| HTTP | code | 触发场景 |
+| --- | --- | --- |
+| 401 | `UNAUTHENTICATED` | 缺少或无法识别的 `X-Staff-Token` |
+| 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
+| 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
+| 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
+| 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
+| 404 | `PAGE_NOT_FOUND` / `REVISION_NOT_FOUND` | 页面或历史版本不存在（或属于其他组织，按不存在处理） |
+| 409 | `VERSION_CONFLICT` | 乐观锁冲突：请求体 `version` 与当前版本不一致（`detail.current_version`） |
+| 409 | `INVALID_STATE` | 版本一致但当前状态不允许该操作（`detail.current_status`），如对 draft 直接 approve、重复重新生成 |
+| 409 | `SLUG_TAKEN` | 同站点内 slug 已被占用 |
+| 422 | `MEDIA_NOT_FOUND` | 区块引用的素材不存在或不属于该站点 |
+| 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
+| 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
+| 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 不在 [1, 1800] 内或不是整数 |
+| 422 | `PREVIEW_TTL_TOO_LONG` | `ttl_seconds` 超过 1800 秒（超过 30 分钟） |
 
 ## 测试
 

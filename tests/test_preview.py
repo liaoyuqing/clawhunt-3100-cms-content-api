@@ -55,6 +55,38 @@ def test_preview_token_longer_than_thirty_minutes_is_rejected(client):
     assert capped.json()["ttl_seconds"] == 1800
 
 
+@pytest.mark.parametrize("ttl", [1799, 1800])
+def test_preview_token_ttl_inside_closed_interval_is_accepted(client, ttl):
+    """允许区间 [1, 1800] 含端点：1799 秒与 1800 秒（30 分钟整）都应签发成功。"""
+    page = S.create_page(client)
+    issued = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": ttl},
+        headers=S.auth(S.ADMIN),
+    )
+    assert issued.status_code == 200
+    body = issued.json()
+    assert body["ttl_seconds"] == ttl
+    assert body["expires_at"] > body["issued_at"]
+    assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
+
+
+def test_preview_token_ttl_just_over_thirty_minutes_is_rejected(client):
+    """1801 秒（超过 30 分钟 1 秒）必须拒绝，与 1800 秒形成边界对照。"""
+    page = S.create_page(client)
+    rejected = client.post(
+        f"/api/site-admin/pages/{page['id']}/preview-token",
+        json={"ttl_seconds": 1801},
+        headers=S.auth(S.ADMIN),
+    )
+    assert rejected.status_code == 422
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
+    assert detail["requested_ttl_seconds"] == 1801
+    assert detail["min_ttl_seconds"] == 1
+    assert detail["max_ttl_seconds"] == 1800
+
+
 @pytest.mark.parametrize("ttl", [0, -5])
 def test_preview_token_ttl_below_one_second_is_rejected(client, ttl):
     page = S.create_page(client)

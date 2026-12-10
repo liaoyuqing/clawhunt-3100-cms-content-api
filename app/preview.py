@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 TOKEN_PREFIX = "v1"
+# 有效期闭区间 [1, 1800] 秒：1800 秒即 30 分钟整，允许；超过 1800 秒拒绝。
 MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
 
