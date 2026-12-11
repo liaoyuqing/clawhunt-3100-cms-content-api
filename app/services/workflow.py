@@ -25,22 +25,22 @@ from .serializers import revision_out
 
 
 def _enforce(page: SitePage, staff: StaffPrincipal, action: str, expected: int) -> None:
-    """跨组织、权限、乐观锁与状态机判定全部交给 app/policy.py，真库与离线共用一套规则。"""
-    try:
-        check_org(page.org_id, staff.org_id)
-        enforce(action, page.status, page.version, expected, staff.permissions)
-    except PolicyError as exc:
-        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
+  """跨组织、权限、乐观锁与状态机判定全部交给 app/policy.py，真库与离线共用一套规则。"""
+  try:
+    check_org(page.org_id, staff.org_id)
+    enforce(action, page.status, page.version, expected, staff.permissions)
+  except PolicyError as exc:
+    raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 
 
 def content_snapshot(page: SitePage, blocks: list[SitePageBlock]) -> dict:
-    return {
-        "title": page.title,
-        "summary": page.summary,
-        "blocks": [
-            {"block_type": row.block_type, "position": row.position, "payload": row.payload} for row in blocks
-        ],
-    }
+  return {
+    "title": page.title,
+    "summary": page.summary,
+    "blocks": [
+      {"block_type": row.block_type, "position": row.position, "payload": row.payload} for row in blocks
+    ],
+  }
 
 
 def _write_revision(
@@ -85,20 +85,20 @@ def submit(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: Tr
 
 
 def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
-    page = get_page(session, staff, page_id, for_update=True)
-    _enforce(page, staff, "approve", body.version)
-    blocks = load_blocks(session, page.id)
-    _, new_version = publish_versions(page.version)
-    snapshot = _write_revision(session, page, blocks, new_version, staff, now)
-    page.live_version = new_version
-    page.live_snapshot = snapshot
-    page.published_at = now
-    page.status = next_status("approve")
-    page.version = new_version
-    page.updated_at = now
-    page.last_rejection_reason = None
-    session.flush()
-    return page
+  page = get_page(session, staff, page_id, for_update=True)
+  _enforce(page, staff, "approve", body.version)
+  blocks = load_blocks(session, page.id)
+  _, new_version = publish_versions(page.version)
+  snapshot = _write_revision(session, page, blocks, new_version, staff, now)
+  page.live_version = new_version
+  page.live_snapshot = snapshot
+  page.published_at = now
+  page.status = next_status("approve")
+  page.version = new_version
+  page.updated_at = now
+  page.last_rejection_reason = None
+  session.flush()
+  return page
 
 
 def reject(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:

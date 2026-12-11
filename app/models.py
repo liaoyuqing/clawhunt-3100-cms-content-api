@@ -50,60 +50,60 @@ class BusinessMixin:
 
 
 class SitePage(BusinessMixin, Base):
-    __tablename__ = "site_page"
-    __table_args__ = (
-        CheckConstraint("status IN ('draft','in_review','published','archived')", name="status_valid"),
-        Index("ux_site_page_slug", "site_id", "slug", unique=True, postgresql_where=text("deleted_at IS NULL")),
-    )
+  __tablename__ = "site_page"
+  __table_args__ = (
+      CheckConstraint("status IN ('draft','in_review','published','archived')", name="status_valid"),
+      Index("ux_site_page_slug", "site_id", "slug", unique=True, postgresql_where=text("deleted_at IS NULL")),
+  )
 
-    slug: Mapped[str] = mapped_column(String(160), nullable=False)
-    title: Mapped[str] = mapped_column(String(200), nullable=False)
-    summary: Mapped[str | None] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    live_version: Mapped[int | None] = mapped_column(Integer)
-    live_snapshot: Mapped[dict | None] = mapped_column(JSONB)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_rejection_reason: Mapped[str | None] = mapped_column(Text)
-    last_rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+  slug: Mapped[str] = mapped_column(String(160), nullable=False)
+  title: Mapped[str] = mapped_column(String(200), nullable=False)
+  summary: Mapped[str | None] = mapped_column(Text)
+  status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+  version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)  # 乐观锁号
+  live_version: Mapped[int | None] = mapped_column(Integer)  # 线上的版本号
+  live_snapshot: Mapped[dict | None] = mapped_column(JSONB)  # 线上整版快照
+  published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+  last_rejection_reason: Mapped[str | None] = mapped_column(Text)
+  last_rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class SitePageBlock(BusinessMixin, Base):
-    __tablename__ = "site_page_block"
-    __table_args__ = (
-        CheckConstraint("position >= 0", name="position_non_negative"),
-        Index(
-            "ux_site_page_block_order",
-            "page_id",
-            "position",
-            unique=True,
-            postgresql_where=text("deleted_at IS NULL"),
-        ),
-    )
+  __tablename__ = "site_page_block"
+  __table_args__ = (
+      CheckConstraint("position >= 0", name="position_non_negative"),
+      Index(
+          "ux_site_page_block_order",
+          "page_id",
+          "position",
+          unique=True,
+          postgresql_where=text("deleted_at IS NULL"),
+      ),
+  )
 
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    block_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    position: Mapped[int] = mapped_column(Integer, nullable=False)
-    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    media_refs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+  page_id: Mapped[uuid.UUID] = mapped_column(
+      PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), nullable=False, index=True
+  )
+  block_type: Mapped[str] = mapped_column(String(32), nullable=False)
+  position: Mapped[int] = mapped_column(Integer, nullable=False)
+  payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+  media_refs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
 
 class SitePageRevision(BusinessMixin, Base):
-    __tablename__ = "site_page_revision"
-    __table_args__ = (UniqueConstraint("page_id", "version", name="page_version"),)
+  __tablename__ = "site_page_revision"
+  __table_args__ = (UniqueConstraint("page_id", "version", name="page_version"),)  # 只收已发布快照
 
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    version: Mapped[int] = mapped_column(Integer, nullable=False)
-    title: Mapped[str] = mapped_column(String(200), nullable=False)
-    summary: Mapped[str | None] = mapped_column(Text)
-    blocks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    source: Mapped[str] = mapped_column(String(16), nullable=False, default="publish")
-    note: Mapped[str | None] = mapped_column(String(200))
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+  page_id: Mapped[uuid.UUID] = mapped_column(
+      PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), nullable=False, index=True
+  )
+  version: Mapped[int] = mapped_column(Integer, nullable=False)
+  title: Mapped[str] = mapped_column(String(200), nullable=False)
+  summary: Mapped[str | None] = mapped_column(Text)
+  blocks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+  source: Mapped[str] = mapped_column(String(16), nullable=False, default="publish")
+  note: Mapped[str | None] = mapped_column(String(200))
+  published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class SiteMedia(BusinessMixin, Base):

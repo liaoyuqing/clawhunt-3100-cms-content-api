@@ -264,6 +264,33 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 请求体校验失败统一为 `422 VALIDATION_ERROR`，`detail.errors` 给出字段路径与原因。
 
+## revalidate 签名格式
+
+`X-Revalidate-Signature` 头值不编码、不改 base64，格式契约为：
+
+- 固定前缀 `sha256=`（7 字符，含结尾那个 `=`），其后接 64 个小写十六进制字符；
+- 总长 71；字符集只有 `0-9a-f` 和前缀里的那一个 `=`，不含 `+`、`/`、空格；
+- 因此是 RFC 7230 的 token68，可直接作为 HTTP 头值逐字传输，无需 URL 编码。
+
+签名原文 `f"{timestamp}.{nonce}.".encode("ascii") + body`，摘要 `hmac.new(secret, 原文, sha256).hexdigest()`。
+
+真实示例（secret `revalidate-secret-0001`、timestamp `1765000000`、nonce `0123456789abcdef0123456789abcdef`、
+body `{"paths":["/pages/membership"],"page_id":"00000000-0000-0000-0000-000000000007","version":3}`）：
+
+```text
+sha256=25e45ad8eb7c04253590fb43fe228d1a6d4e153450869f8321d0831d064c557a
+```
+
+服务端校验伪代码：
+
+```python
+expected = "sha256=" + hmac.new(secret, f"{ts}.{nonce}.".encode("ascii") + body, hashlib.sha256).hexdigest()
+if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
+    return 401
+```
+
+用例 `tests/test_revalidate.py::test_signature_header_is_token68_compatible` 断言正则 `^sha256=[0-9a-f]{64}$` 匹配、长度 71、无 `+/ ` 字符，并把它放进 httpx 请求头用 MockTransport 逐字读回比对。
+
 ## 错误码表
 
 | HTTP | code | 触发场景 |

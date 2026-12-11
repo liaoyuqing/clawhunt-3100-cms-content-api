@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 
 import httpx
 
@@ -216,3 +217,26 @@ def test_nonce_differs_between_two_sends():
     client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
     client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
     assert len(set(nonces)) == 2
+
+def test_signature_header_is_token68_compatible():
+    """X-Revalidate-Signature 是 RFC 7230 token68：`sha256=` + 64 个小写十六进制字符，总长 71。"""
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["value"] = request.headers["x-revalidate-signature"]
+        seen["raw"] = request.read()
+        return httpx.Response(200, json={"revalidated": True})
+
+    page_id = _uuid.UUID(int=7)
+    client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler), clock=lambda: 1765000000.5)
+    assert client.send(["/pages/faq"], page_id, 3).ok is True
+    value = seen["value"]
+    assert re.fullmatch(r"sha256=[0-9a-f]{64}", value)
+    assert len(value) == 71
+    assert value.startswith("sha256=")
+    digest = value[len("sha256="):]
+    assert set(digest) <= set("0123456789abcdef")
+    assert not ({"+", "/", " ", "="} & set(digest))
+    # token68 值可直接放进请求头并被对端逐字读回（httpx 未做任何转义）
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"echo": r.headers["x-revalidate-signature"]}))) as echo:
+        assert echo.post(S.REVALIDATE_URL, headers={"X-Revalidate-Signature": value}).json()["echo"] == value

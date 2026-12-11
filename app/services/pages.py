@@ -142,29 +142,29 @@ def list_pages(
 
 
 def update_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: PageUpdate, now: datetime) -> SitePage:
-    page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
-    guard_draft(page, "内容编辑")
-    if body.slug is not None and body.slug != page.slug:
-        taken = session.execute(
-            select(SitePage.id).where(
-                SitePage.site_id == page.site_id,
-                SitePage.slug == body.slug,
-                SitePage.id != page.id,
-                SitePage.deleted_at.is_(None),
-            )
-        ).first()
-        if taken:
-            raise api_error(409, "SLUG_TAKEN", "同一站点下该 slug 已被占用", slug=body.slug)
-        page.slug = body.slug
-    if body.title is not None:
-        page.title = body.title
-    if body.summary is not None:
-        page.summary = body.summary
-    page.version += 1
-    page.updated_at = now
-    session.flush()
-    return page
+  page = get_page(session, staff, page_id, for_update=True)
+  guard_version(page, body.version)
+  guard_draft(page, "内容编辑")
+  if body.slug is not None and body.slug != page.slug:
+    taken = session.execute(
+        select(SitePage.id).where(
+            SitePage.site_id == page.site_id,
+            SitePage.slug == body.slug,
+            SitePage.id != page.id,
+            SitePage.deleted_at.is_(None),
+        )
+    ).first()
+    if taken:
+        raise api_error(409, "SLUG_TAKEN", "同一站点下该 slug 已被占用", slug=body.slug)
+    page.slug = body.slug
+  if body.title is not None:
+    page.title = body.title
+  if body.summary is not None:
+    page.summary = body.summary
+  page.version += 1
+  page.updated_at = now
+  session.flush()
+  return page
 
 
 def replace_blocks(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: BlocksPut, now: datetime) -> SitePage:

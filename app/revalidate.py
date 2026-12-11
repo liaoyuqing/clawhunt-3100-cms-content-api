@@ -60,6 +60,12 @@ class RevalidateClient:
         return f"{timestamp}.{nonce}.".encode("ascii") + body
 
     def signature(self, body: bytes, *, timestamp: str, nonce: str) -> str:
+        """返回 `X-Revalidate-Signature` 头值，格式契约（不编码、不改 base64）：
+
+        `sha256=`（7 字符固定前缀）+ 64 个小写十六进制字符 = 总长 71；
+        字符集 0-9a-f 与那个前缀 `=`，不含 `+`、`/`、空格，属 RFC 7230 的 token68，
+        可直接作为 HTTP 头值逐字传输，无需 URL 编码。
+        """
         digest = hmac.new(self._secret, self._signing_text(timestamp, nonce, body), hashlib.sha256).hexdigest()
         return "sha256=" + digest
 
