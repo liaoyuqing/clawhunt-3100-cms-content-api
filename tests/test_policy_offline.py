@@ -146,7 +146,7 @@ def test_preview_window_within_thirty_minutes_is_accepted(ttl):
 def test_preview_window_over_thirty_minutes_is_rejected(ttl):
     with pytest.raises(PolicyError) as excinfo:
         policy.check_preview_window(ttl)
-    assert excinfo.value.status_code == 422
+    assert excinfo.value.status_code == 400
     assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
 
 

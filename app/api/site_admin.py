@@ -37,18 +37,17 @@ router = APIRouter(prefix="/api/site-admin", tags=["site-admin"])
 
 
 def _preview_ttl(raw: object) -> int:
-    """预览令牌有效期：ttl > 1800 超长、ttl < 1 或非数字非法，其余（含小数秒）放行；错误一律 422。"""
+    """预览令牌有效期：非数字/< 1 秒是请求体校验错误（422 PREVIEW_TTL_INVALID），
+    > 1800 秒是业务规则拒绝（400 PREVIEW_TTL_TOO_LONG），区间内（含小数秒）放行。"""
     try:
         ttl = parse_ttl_seconds(raw)
     except PreviewTokenError as exc:
-        raise api_error(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            exc.code,
-            exc.message,
-            requested_ttl_seconds=raw,
-            min_ttl_seconds=MIN_TTL_SECONDS,
-            max_ttl_seconds=MAX_TTL_SECONDS,
-        ) from exc
+        extra: dict[str, object] = {"requested_ttl_seconds": raw, "min_ttl_seconds": MIN_TTL_SECONDS}
+        if exc.code == "PREVIEW_TTL_TOO_LONG":
+            extra["max_seconds"] = MAX_TTL_SECONDS
+        else:
+            extra["max_ttl_seconds"] = MAX_TTL_SECONDS
+        raise api_error(exc.status_code, exc.code, exc.message, **extra) from exc
     if ttl == ttl.to_integral_value():
         return int(ttl)
     return ttl

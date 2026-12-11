@@ -89,9 +89,8 @@ def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
   _enforce(page, staff, "approve", body.version)
   blocks = load_blocks(session, page.id)
   _, new_version = publish_versions(page.version)
-  snapshot = _write_revision(session, page, blocks, new_version, staff, now)
+  _write_revision(session, page, blocks, new_version, staff, now)
   page.live_version = new_version
-  page.live_snapshot = snapshot
   page.published_at = now
   page.status = next_status("approve")
   page.version = new_version
@@ -121,7 +120,6 @@ def archive(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
     _enforce(page, staff, "archive", body.version)
     page.status = next_status("archive")
     page.live_version = None
-    page.live_snapshot = None
     page.version += 1
     page.updated_at = now
     session.flush()
@@ -209,13 +207,25 @@ def list_revisions(session: Session, staff: StaffPrincipal, page_id: uuid.UUID):
     return [revision_out(row, is_live=False) for row in rows]
 
 
-def live_content(page: SitePage) -> dict:
-    if page.live_version is None or not page.live_snapshot:
+def live_content(session: Session, page: SitePage) -> dict:
+    """线上内容 = site_page_revision 里 live_version 指向的那一行。
+
+    site_page 只存指针（live_version），不存第二份副本：唯一事实来源是 revision 行，
+    因此改工作区区块、回滚生成草稿都不会影响线上内容。
+    """
+    if page.live_version is None:
         raise api_error(404, "PAGE_NOT_PUBLISHED", "该页面尚未发布")
-    snapshot = page.live_snapshot
+    row = session.execute(
+        select(SitePageRevision).where(
+            SitePageRevision.page_id == page.id,
+            SitePageRevision.version == page.live_version,
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise api_error(404, "PAGE_NOT_PUBLISHED", "该页面尚未发布")
     return {
-        "title": snapshot.get("title"),
-        "summary": snapshot.get("summary"),
-        "blocks": snapshot.get("blocks", []),
-        "version": page.live_version,
+        "title": row.title,
+        "summary": row.summary,
+        "blocks": row.blocks,
+        "version": row.version,
     }

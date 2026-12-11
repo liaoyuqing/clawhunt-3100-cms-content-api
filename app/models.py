@@ -61,8 +61,7 @@ class SitePage(BusinessMixin, Base):
   summary: Mapped[str | None] = mapped_column(Text)
   status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
   version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)  # 乐观锁号
-  live_version: Mapped[int | None] = mapped_column(Integer)  # 线上的版本号
-  live_snapshot: Mapped[dict | None] = mapped_column(JSONB)  # 线上整版快照
+  live_version: Mapped[int | None] = mapped_column(Integer)  # 线上指向哪一条 revision（唯一事实来源）
   published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
   last_rejection_reason: Mapped[str | None] = mapped_column(Text)
   last_rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

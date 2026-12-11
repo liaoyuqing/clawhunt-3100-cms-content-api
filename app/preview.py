@@ -30,14 +30,14 @@ class PreviewTokenError(Exception):
 
 
 def parse_ttl_seconds(raw: object) -> Decimal:
-  """ttl_seconds 转 Decimal 精确比较：< 1 非法，> 1800 超长，其余放行。"""
+  """ttl_seconds 转 Decimal 精确比较：< 1 或非数字是请求体校验错误（422），> 1800 是业务规则拒绝（400）。"""
   if isinstance(raw, bool) or not isinstance(raw, (int, float)):
     raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, "预览令牌有效期必须是数字（秒），可用小数")
   ttl = Decimal(str(raw))
   if not ttl.is_finite() or ttl < MIN_TTL:
     raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒")
   if ttl > MAX_TTL:
-    raise PreviewTokenError("PREVIEW_TTL_TOO_LONG", 422, f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟整），超过 30 分钟一律拒绝")
+    raise PreviewTokenError("PREVIEW_TTL_TOO_LONG", 400, f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟整），超过 30 分钟一律拒绝")
   return ttl
 
 

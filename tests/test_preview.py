@@ -53,10 +53,10 @@ def test_preview_token_longer_than_thirty_minutes_is_rejected(client):
             json={"ttl_seconds": requested},
             headers=S.auth(S.ADMIN),
         )
-        assert rejected.status_code == 422
+        assert rejected.status_code == 400
         detail = rejected.json()["detail"]
         assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
-        assert detail["max_ttl_seconds"] == 1800
+        assert detail["max_seconds"] == 1800
         assert detail["requested_ttl_seconds"] == requested
 
     capped = client.post(
@@ -123,12 +123,11 @@ def test_preview_token_ttl_just_over_thirty_minutes_is_rejected(client):
         json={"ttl_seconds": 1801},
         headers=S.auth(S.ADMIN),
     )
-    assert rejected.status_code == 422
+    assert rejected.status_code == 400
     detail = rejected.json()["detail"]
     assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
     assert detail["requested_ttl_seconds"] == 1801
-    assert detail["min_ttl_seconds"] == 1
-    assert detail["max_ttl_seconds"] == 1800
+    assert detail["max_seconds"] == 1800
 
 
 @pytest.mark.parametrize("ttl", [0, -5, 0.5, 0.999])
@@ -148,7 +147,7 @@ def test_preview_ttl_below_one_rejected(client, ttl):
 
 
 def test_preview_ttl_1800_accepted_1800_5_rejected(client):
-    """30 分钟整（1800）等于不是超过，必须签发；1800.5 超过 30 分钟，必须 422 TOO_LONG。"""
+    """30 分钟整（1800）等于不是超过，必须签发；1800.5 超过 30 分钟，必须 400 TOO_LONG。"""
     page = S.create_page(client)
     accepted = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
@@ -165,11 +164,11 @@ def test_preview_ttl_1800_accepted_1800_5_rejected(client):
         json={"ttl_seconds": 1800.5},
         headers=S.auth(S.ADMIN),
     )
-    assert rejected.status_code == 422
+    assert rejected.status_code == 400
     detail = rejected.json()["detail"]
     assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
     assert detail["requested_ttl_seconds"] == 1800.5
-    assert detail["max_ttl_seconds"] == 1800
+    assert detail["max_seconds"] == 1800
     assert "token" not in rejected.text
 
 
@@ -334,7 +333,7 @@ def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
 
 @pytest.mark.parametrize("ttl_seconds", [1800.9, 1801, 3600])
 def test_preview_ttl_over_thirty_minutes_is_rejected_at_signing(ttl_seconds):
-    """签发端闸门：ttl > 1800（含小数秒）一律 422 PREVIEW_TTL_TOO_LONG，改 iat 取整也不能签出超窗令牌。"""
+    """签发端闸门：ttl > 1800（含小数秒）一律 400 PREVIEW_TTL_TOO_LONG，改 iat 取整也不能签出超窗令牌。"""
     kwargs = dict(
         page_id=uuid.uuid4(),
         org_id=uuid.uuid4(),

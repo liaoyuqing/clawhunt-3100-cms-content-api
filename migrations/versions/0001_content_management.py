@@ -36,7 +36,6 @@ def upgrade() -> None:
         sa.Column("status", sa.String(16), server_default="draft", nullable=False),
         sa.Column("version", sa.Integer(), server_default="1", nullable=False),
         sa.Column("live_version", sa.Integer(), nullable=True),
-        sa.Column("live_snapshot", JSONB, nullable=True),
         sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_rejection_reason", sa.Text(), nullable=True),
         sa.Column("last_rejected_at", sa.DateTime(timezone=True), nullable=True),

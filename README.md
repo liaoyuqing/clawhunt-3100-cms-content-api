@@ -172,7 +172,9 @@ draft/published --archive--> archived   （published 归档时一并下线）
   （`app/policy.py::enforce`）：版本不符报 `conflict_type="version"`，版本一致而状态不允许才报
   `conflict_type="state"`。同一请求同时撞上两类时只报版本冲突，避免把「别人先改了」误判成状态问题。
 - 已发布页面不能直接改内容，必须 `rollback` 到目标版本生成新草稿，再走提交与审核。
-- 线上内容由 `live_version` + `live_snapshot` 保存；`approve` 时把新版本写入 `site_page_revision` 并切换线上。
+- 线上内容 = `site_page_revision` 里 `live_version` 指向的那一行；`site_page` 只存指针，不存第二份副本（唯一事实来源）。
+  `approve` 在一个事务里追加 revision 行并把 `live_version` 指向它，读取线上内容时按 `(page_id, live_version)` 回查该行。
+  取不到那一行一律 `404 PAGE_NOT_PUBLISHED`。
 
 ### version 与 revision 的关系
 
@@ -185,7 +187,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
   草稿（含被驳回、提交中的草稿）从不进入该表；命中不到一律 `404 REVISION_NOT_FOUND`，并回显
   `version` 与 `published_versions`（已发布版本列表，可能为空数组），绝不回退到草稿内容。
 - `rollback` 的写入只有工作区：读该版本快照 → 替换区块 → `page.status = draft`、`page.version + 1`，
-  响应里返回新的 `version`；`live_version` / `live_snapshot` 不动，因此审核通过前线上内容不变。
+  响应里返回新的 `version`；`live_version` 不动（仍指向旧 revision），因此审核通过前线上内容逐字段不变。
+- `archive` 只把 `live_version` 置空，历史 revision 全部保留。
 - `GET /pages/{id}/revisions` 只列已发布版本（倒序），`is_live=true` 标出当前线上那一行。
 
 ## 区块
@@ -206,7 +209,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 | --- | --- |
 | 0.5 / 0 / 负数 / 非数字（字符串、布尔、null） | `422 PREVIEW_TTL_INVALID` |
 | 1 / 1799.9 / 1800 | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
-| 1800.5 / 1801 / 3600 | `422 PREVIEW_TTL_TOO_LONG`，不返回令牌 |
+| 1800.5 / 1801 / 3600 | `400 PREVIEW_TTL_TOO_LONG`，不返回令牌，响应体带 `max_seconds: 1800` |
 
 - 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
   `minimum: 1`、`maximum: 1800`、`type: number`。
@@ -310,7 +313,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
 | 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
-| 422 | `PREVIEW_TTL_TOO_LONG` | 签发端：`ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝；`ttl_seconds` 是供测试触达拒绝分支的内部参数，产品默认固定 1800） |
+| 400 | `PREVIEW_TTL_TOO_LONG` | 签发端业务规则拒绝：`ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝），附 `max_seconds=1800`；这是业务规则而非语法错误，422 留给 schema 校验 |
 
 ## 测试
 

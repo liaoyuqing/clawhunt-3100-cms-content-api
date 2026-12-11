@@ -138,5 +138,5 @@ def check_preview_window(ttl: Any, max_window: int = PREVIEW_MAX_WINDOW_SECONDS)
   except PreviewTokenError as exc:
     raise PolicyError(exc.status_code, exc.code, exc.message) from exc
   if ttl_seconds > max_window:
-    raise PolicyError(422, "PREVIEW_TTL_TOO_LONG", f"预览令牌有效期超过 {max_window} 秒（30 分钟）")
+    raise PolicyError(400, "PREVIEW_TTL_TOO_LONG", f"预览令牌有效期超过 {max_window} 秒（30 分钟）")
   return ttl_seconds

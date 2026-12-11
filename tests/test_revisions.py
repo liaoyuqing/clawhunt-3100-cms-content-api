@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from sqlalchemy import inspect
+
+from app.models import SitePage
 from tests import support as S
 
 
@@ -204,3 +207,46 @@ def test_rollback_then_publish_bumps_version_and_appends_revision(client):
     live = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
     assert live["version"] == published["live_version"]
     assert live["blocks"][0]["payload"]["heading"] == "第一版"
+
+def test_live_content_comes_from_revision_row_not_a_page_column(client):
+    """线上内容只来自 site_page_revision：site_page 不再存快照副本，改工作区块不影响线上。"""
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("发布版")]).json()
+    page = S.submit_page(client, page)
+    published = S.approve_page(client, page)["page"]
+    live_before = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live_before["version"] == published["live_version"]
+    assert live_before["blocks"][0]["payload"]["heading"] == "发布版"
+    # 发布后改工作区块：线上仍读 revision 行，逐字段不变
+    rolled = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{published['live_version']}",
+        json={"version": published["version"]},
+        headers=S.auth(),
+    ).json()
+    assert rolled["status"] == "draft"
+    S.put_blocks(client, rolled, [S.hero_block("草稿改版")])
+    live_after = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live_after == live_before
+    # site_page 表里没有 live_snapshot 列（单一事实来源）
+    column_names = {column.key for column in inspect(SitePage).columns}
+    assert "live_version" in column_names
+    assert "live_snapshot" not in column_names
+
+
+def test_rollback_generates_new_draft_and_live_pointer_unchanged(client):
+    """回滚生成新草稿：live_version 指针不动、线上内容不变、status=draft 且版本号 +1。"""
+    first, second = _publish_twice(client)
+    page_id = second["id"]
+    live_before = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    rolled = client.post(
+        f"/api/site-admin/pages/{page_id}/rollback/{first['live_version']}",
+        json={"version": second["version"]},
+        headers=S.auth(),
+    ).json()
+    assert rolled["status"] == "draft"
+    assert rolled["version"] == second["version"] + 1
+    assert rolled["live_version"] == second["live_version"]
+    detail = client.get(f"/api/site-admin/pages/{page_id}", headers=S.auth()).json()
+    assert detail["live_version"] == second["live_version"]
+    live_after = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live_after == live_before

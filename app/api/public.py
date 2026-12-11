@@ -36,7 +36,7 @@ def read_live_page(
     ).scalar_one_or_none()
     if page is None:
         raise api_error(404, "PAGE_NOT_FOUND", "页面不存在")
-    content = workflow.live_content(page)
+    content = workflow.live_content(session, page)
     return LivePageOut(
         site_id=page.site_id,
         slug=page.slug,
