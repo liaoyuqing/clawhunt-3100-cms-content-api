@@ -75,10 +75,9 @@ def test_matching_version_passes():
     assert policy.check_version(current=7, expected=7) is None
 
 
-def test_approve_uses_one_new_version_for_revision_and_live_version():
-    revision_version, live_version = policy.publish_versions(7)
-    assert revision_version == 7
-    assert live_version == 8
+def test_publish_bumps_published_version_by_one_only():
+    # 已发布版本号独占：rollback 只改 live_version 指针，不消耗它；每次成功发布才 +1。
+    assert policy.next_published_version(7) == 8
 
 
 # ---------- 回滚目标（AC6） ----------

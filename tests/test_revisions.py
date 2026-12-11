@@ -196,8 +196,8 @@ def test_rollback_then_publish_bumps_version_and_appends_revision(client):
     assert rolled["status"] == "draft"
     assert rolled["version"] == second["version"] + 1
     published = S.publish_page(client, rolled)["page"]
-    assert published["version"] == rolled["version"] + 2
-    assert published["live_version"] == published["version"]
+    assert published["version"] == rolled["version"] + 2  # lock_version 只做并发控制
+    assert published["live_version"] == published["published_version"] == second["published_version"] + 1
     after = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=S.auth()).json()
     assert len(after) == len(before) + 1
     versions = sorted(item["version"] for item in after)
@@ -231,6 +231,45 @@ def test_live_content_comes_from_revision_row_not_a_page_column(client):
     column_names = {column.key for column in inspect(SitePage).columns}
     assert "live_version" in column_names
     assert "live_snapshot" not in column_names
+
+
+def test_published_version_stays_contiguous_across_rollback_republish(client):
+    """AC2/AC4：发布 v1..v4 → 回滚 v2（线上仍 v4）→ 再发布得 v5；发布号连续、lock_version 单调而非跳号。"""
+    page = S.create_page(client)
+    page = S.publish_page(client, page, blocks=[S.hero_block("第1版")])["page"]
+    locks = [page["version"]]
+    for n in range(2, 5):
+        # 已发布页不能直接改；先回滚到当前线上快照生成草稿（不消耗发布号），再改区块并发布。
+        rolled = client.post(
+            f"/api/site-admin/pages/{page['id']}/rollback/{page['live_version']}",
+            json={"version": page["version"]},
+            headers=S.auth(),
+        )
+        assert rolled.status_code == 200, rolled.text
+        page = S.publish_page(client, rolled.json(), blocks=[S.hero_block(f"第{n}版")])["page"]
+        assert page["published_version"] == page["live_version"] == n
+        locks.append(page["version"])
+    assert all(b > a for a, b in zip(locks, locks[1:]))
+    rolled = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/2",
+        json={"version": page["version"]},
+        headers=S.auth(),
+    ).json()
+    assert rolled["status"] == "draft"
+    assert rolled["published_version"] == 4
+    assert rolled["live_version"] == 4  # 回滚不改线上指针，也不消耗已发布号
+    assert rolled["version"] > locks[-1]
+    published = S.publish_page(client, rolled)["page"]
+    assert published["published_version"] == published["live_version"] == 5  # 5，不是 11
+    assert published["version"] > rolled["version"]
+    versions = sorted(
+        item["version"]
+        for item in client.get(f"/api/site-admin/pages/{page['id']}/revisions", headers=S.auth()).json()
+    )
+    assert versions == [1, 2, 3, 4, 5]
+    live = client.get(f"/api/site-pages/{S.SITE_ID}/membership").json()
+    assert live["version"] == 5
+    assert live["blocks"][0]["payload"]["heading"] == "第2版"
 
 
 def test_rollback_generates_new_draft_and_live_pointer_unchanged(client):

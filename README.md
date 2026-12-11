@@ -123,7 +123,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：全绿（进度行 `[100%]`，当前 193 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
+   预期：全绿（进度行 `[100%]`，当前 199 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
    **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：15 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
@@ -166,8 +166,8 @@ draft --submit--> in_review --approve--> published
 draft/published --archive--> archived   （published 归档时一并下线）
 ```
 
-- 每次成功写操作 `version` 加一；请求体里的 `version` 与库中不一致返回 `409 VERSION_CONFLICT`，
-  并回传 `current_version`，客户端据此合并后重试。
+- 每次成功写操作乐观锁号加一（API 字段名仍是 `version`，库里是 `page.lock_version`）；请求体里的
+  `version` 与库中不一致返回 `409 VERSION_CONFLICT`，并回传 `current_version`，客户端据此合并后重试。
 - 两类 409 用 `conflict_type` 区分，判定顺序固定为「跨组织 → 权限 → 版本 → 状态」
   （`app/policy.py::enforce`）：版本不符报 `conflict_type="version"`，版本一致而状态不允许才报
   `conflict_type="state"`。同一请求同时撞上两类时只报版本冲突，避免把「别人先改了」误判成状态问题。
@@ -180,14 +180,17 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 | 概念 | 含义 | 推进时机 |
 | --- | --- | --- |
-| `page.version` | 页面级单调计数器，同时充当乐观锁版本号 | 每次成功写操作 +1（新建=1；改标题/存区块/提交/驳回/审核通过/回滚/归档都 +1） |
-| `site_page_revision(version)` | **已发布**内容的快照，`UNIQUE(page_id, version)` | 只在 `approve` 时追加一行，版本号取 `page.version + 1` |
+| `page.lock_version`（请求/响应字段 `version`） | 乐观锁号，只做并发控制，可跳号 | 每次成功写 +1（新建=1；改标题/存区块/提交/驳回/审核通过/回滚/归档） |
+| `page.published_version` | **已发布版本号**，连续不跳号，独占唯一 | 只在 `approve` 成功时 +1（首次发布=1） |
+| `site_page_revision(version)` | **已发布**快照，`UNIQUE(page_id, version)`，`status='published'` | `approve` 时追加一行，版本号取 `published_version` |
 
 - `rollback/{version}` 的 `version` 只按 `site_page_revision` 查：该表只存已发布版本，所以入参**只会命中已发布版本**，
   草稿（含被驳回、提交中的草稿）从不进入该表；命中不到一律 `404 REVISION_NOT_FOUND`，并回显
   `version` 与 `published_versions`（已发布版本列表，可能为空数组），绝不回退到草稿内容。
-- `rollback` 的写入只有工作区：读该版本快照 → 替换区块 → `page.status = draft`、`page.version + 1`，
-  响应里返回新的 `version`；`live_version` 不动（仍指向旧 revision），因此审核通过前线上内容逐字段不变。
+- `rollback` 的写入只有工作区：读该版本快照 → 替换区块 → `page.status = "draft"`、`lock_version + 1`；`published_version`
+  与 `live_version` 都不动（仍指向旧 revision），因此审核通过前线上内容逐字段不变，也不消耗已发布号。
+- 回滚后再发布只让 `published_version` +1（例：发布 v1..v4 → 回滚 v2 → 再发布得 v5，而不是跳到 v11）；
+  `lock_version` 单调递增只反映写次数。
 - `archive` 只把 `live_version` 置空，历史 revision 全部保留。
 - `GET /pages/{id}/revisions` 只列已发布版本（倒序），`is_live=true` 标出当前线上那一行。
 
@@ -218,26 +221,28 @@ draft/published --archive--> archived   （published 归档时一并下线）
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`401 PREVIEW_TOKEN_SCOPE_MISMATCH`
-- **校验端六道判定**（`app/preview.py::verify_preview_token`，签名校验通过后按固定顺序执行）：
+- **校验端四道时间判定 + 一道 scope**（`app/preview.py::verify_preview_token`，签名校验通过后按固定顺序执行）：
 
   | 顺序 | 判据 | 不满足时 |
   | --- | --- | --- |
   | 1 | `exp > iat` | `401 PREVIEW_TOKEN_INVALID` |
   | 2 | `exp - iat <= 1800s` | `401 PREVIEW_TOKEN_TOO_LONG` |
-  | 3 | `iat <= now + 300s`（时钟偏差容差 `CLOCK_SKEW_SECONDS`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
+  | 3 | `iat <= now + 60s`（只容忍签发时刻超前，`CLOCK_SKEW_SECONDS`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
   | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
-  | 5 | `iat >= now - 300s`（签发时刻不得落后容差） | `401 PREVIEW_TOKEN_IAT_SKEW` |
-  | 6 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
+  | 5 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
 
+  有效期只由 `exp = iat + ttl` 决定：**不设「iat 落后即拒」**，`iat` 早只意味着剩余寿命变短
+  （iat = now − 900s、ttl = 1800 → 仍有效，只剩 900s），避免误伤真实但未过期的令牌；只有 `iat` 超前 60s 以上才判尚未生效。
   第 3 道必须排在过期判定之前：`iat` 落在未来的令牌若先比 `exp`，会被误报成「已过期」而不是「尚未生效」。
-  第 6 道在时间闸门之后执行：`verify_preview_token(..., page_id=<请求页面>)` 直接比对 claims 的 `pid`，
+  第 5 道在时间闸门之后执行：`verify_preview_token(..., page_id=<请求页面>)` 直接比对 claims 的 `pid`，
   公开预览路由 `GET /api/site-preview/{page_id}` 把路径参数传进来，跨页请求在取任何内容之前就被 401 拒绝；
   不传 `page_id` 的调用方只做签名与时间校验，路由层不会漏传。
-  第 2、3、5 道都不看签发接口的 `ttl_seconds`：令牌有效期以 `iat` 为起点，`iat` 远在过去的令牌即使 `exp` 还在未来也不该有 30 分钟寿命，
-  所以任何构建、任何路径签出的令牌都过同一套闸门。用例：`test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`
-  （手工签名 1801 / 3600 / 86400 均 401）、`test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）、
-  `test_token_with_far_past_iat_is_rejected`（iat = now − 900s、exp = now + 900s → `IAT_SKEW`）、`test_token_with_future_iat_is_rejected`
-  （iat = now + 3600s → `NOT_YET_VALID`）、`test_token_exactly_at_expiry_is_rejected`（now == exp → `EXPIRED`）、
+  第 2、3 道都不看签发接口的 `ttl_seconds`，任何构建签出的令牌都过同一套闸门。用例：
+  `test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`（手工签名 1801 / 3600 / 86400 均 401）、
+  `test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）、
+  `test_token_with_old_iat_but_unexpired_is_accepted`（iat = now − 900s、exp = now + 900s → 200 且剩余 900s）、
+  `test_token_with_future_iat_is_rejected`（iat = now + 3600s → `NOT_YET_VALID`）、
+  `test_token_exactly_at_expiry_is_rejected`（now == exp → `EXPIRED`）、
   `test_token_within_skew_is_accepted`（iat = now − 120s、exp = now + 1680s → 200）。
 
 ## 发布后重新生成
@@ -319,8 +324,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
 | 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何冷却期超过 30 分钟的令牌 |
-| 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 300 秒以上（时钟偏差容差外） |
-| 401 | `PREVIEW_TOKEN_IAT_SKEW` | 令牌 `iat` 早于校验方当前时间 300 秒以上（签发时刻不合理） |
+| 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 60 秒以上（时钟偏差容差外） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |

@@ -228,7 +228,7 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
 def test_preview_token_valid_before_expiry(client, clock):
     page = S.create_page(client)
     issued = _issue(client, page).json()
-    # 推进 290 秒：仍在 1800 秒有效期内，且 iat 落后不足 300 秒，不触发签发时刻容差。
+    # 推进 290 秒：仍在 1800 秒有效期内，iat 落后只是剩余寿命变短，不影响放行。
     clock.advance(minutes=4, seconds=50)
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
     assert preview.status_code == 200
@@ -387,20 +387,20 @@ def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
     assert preview.json()["page_id"] == page["id"]
 
 
-def test_token_with_far_past_iat_is_rejected(client, clock):
-    """第 4 道判定：iat 早于校验方 300 秒以上即拒绝，即使 exp 还在未来也不放行。"""
+def test_token_with_old_iat_but_unexpired_is_accepted(client, clock):
+    """有效期只由 exp 决定：iat 落后 900 秒不构成拒绝，剩余寿命 900 秒仍可预览。"""
     page = S.create_page(client)
     now = clock()
-    # iat 落在 900 秒前、exp 落在 900 秒后：窗口 1800 秒（过第 2 道）、未过期（过第 3 道），
-    # 只有「iat 落后超过 300 秒」这一道能拦下，故断言必然命中 IAT_SKEW 而非 EXPIRED。
     token = _forge_token(page, now - timedelta(seconds=900), 1800)
+    claims = verify_preview_token(S.PREVIEW_SECRET, token, now=now)
+    assert claims.expires_at - now == timedelta(seconds=900)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
-    assert preview.status_code == 401
-    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_IAT_SKEW"
+    assert preview.status_code == 200
+    assert preview.json()["page_id"] == page["id"]
 
 
 def test_token_with_future_iat_is_rejected(client, clock):
-    """第 4 道判定：iat 晚于校验方 300 秒以上即拒绝（令牌还没到生效时刻）。"""
+    """第 3 道判定：iat 晚于校验方 60 秒以上即拒绝（令牌还没到生效时刻）。"""
     page = S.create_page(client)
     now = clock()
     token = _forge_token(page, now + timedelta(seconds=3600), 1800)
@@ -410,7 +410,7 @@ def test_token_with_future_iat_is_rejected(client, clock):
 
 
 def test_token_exactly_at_expiry_is_rejected(client, clock):
-    """第 3 道判定边界：now == exp 即过期（区间是左闭右开）。"""
+    """第 4 道判定边界：now == exp 即过期（区间是左闭右开）。"""
     page = S.create_page(client)
     now = clock()
     token = _forge_token(page, now, 1800)
@@ -420,7 +420,7 @@ def test_token_exactly_at_expiry_is_rejected(client, clock):
 
 
 def test_token_within_skew_is_accepted(client, clock):
-    """容差不误伤：iat 比 now 早 120 秒、仍在 300 秒内，令牌可用。"""
+    """落后时钟不误伤：iat 比 now 早 120 秒（超过 60 秒容差也放行），有效期未到即可用。"""
     page = S.create_page(client)
     now = clock()
     token = _forge_token(page, now - timedelta(seconds=120), 1800)

@@ -29,6 +29,7 @@
             "type": "string"
           },
           "payload": {
+            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -615,6 +616,10 @@
             ],
             "title": "Published At"
           },
+          "published_version": {
+            "title": "Published Version",
+            "type": "integer"
+          },
           "site_id": {
             "format": "uuid",
             "title": "Site Id",
@@ -669,6 +674,7 @@
           "summary",
           "status",
           "version",
+          "published_version",
           "live_version",
           "published_at",
           "updated_at"
@@ -734,6 +740,10 @@
             ],
             "title": "Published At"
           },
+          "published_version": {
+            "title": "Published Version",
+            "type": "integer"
+          },
           "site_id": {
             "format": "uuid",
             "title": "Site Id",
@@ -788,6 +798,7 @@
           "summary",
           "status",
           "version",
+          "published_version",
           "live_version",
           "published_at",
           "updated_at"
@@ -1148,6 +1159,7 @@
             "type": "string"
           },
           "payload": {
+            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -1193,6 +1205,13 @@
       },
       "ValidationError": {
         "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
           "loc": {
             "items": {
               "anyOf": [

@@ -34,7 +34,7 @@ def get_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, *, for
 def guard_version(page: SitePage, expected: int) -> None:
     """AC4 乐观锁：判定本身在 app/policy.py::check_version（离线可测），这里只转成 HTTP 错误。"""
     try:
-        check_version(page.version, expected)
+        check_version(page.lock_version, expected)
     except PolicyError as exc:
         raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 
@@ -109,7 +109,8 @@ def create_page(session: Session, staff: StaffPrincipal, body: PageCreate, now: 
         title=body.title,
         summary=body.summary,
         status="draft",
-        version=1,
+        lock_version=1,
+        published_version=0,
         created_at=now,
         created_by=staff.id,
         updated_at=now,
@@ -161,7 +162,7 @@ def update_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, bod
     page.title = body.title
   if body.summary is not None:
     page.summary = body.summary
-  page.version += 1
+  page.lock_version += 1
   page.updated_at = now
   session.flush()
   return page
@@ -198,7 +199,7 @@ def replace_blocks(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, 
             )
         )
     sync_media_usage(session, before, after, now)
-    page.version += 1
+    page.lock_version += 1
     page.updated_at = now
     session.flush()
     return page

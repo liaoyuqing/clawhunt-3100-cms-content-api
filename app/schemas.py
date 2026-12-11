@@ -223,7 +223,8 @@ class PageSummaryOut(BaseModel):
     title: str
     summary: str | None
     status: str
-    version: int
+    version: int  # 乐观锁号（每次成功写 +1），请求回传它做并发控制
+    published_version: int  # 已发布版本号（仅成功发布 +1），连续不跳号
     live_version: int | None
     published_at: datetime | None
     updated_at: datetime | None

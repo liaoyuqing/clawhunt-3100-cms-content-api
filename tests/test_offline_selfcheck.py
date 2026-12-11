@@ -238,8 +238,8 @@ def test_offline_conflict_type_separates_version_and_state():
     assert state.value.code == "INVALID_STATE"
     assert state.value.as_detail()["conflict_type"] == "state"
 
-def test_offline_far_past_iat_is_rejected():
-    """第 4 道判定（离线）：iat 早于校验方 600 秒即 401 IAT_SKEW，不依赖数据库。"""
+def test_offline_old_iat_is_still_valid():
+    """只由 exp 决定有效期（离线）：iat 早于校验方 600 秒、尚未过期即放行，剩余 300 秒。"""
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     payload = {
         "v": 1,
@@ -252,10 +252,8 @@ def test_offline_far_past_iat_is_rejected():
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
-    assert excinfo.value.code == "PREVIEW_TOKEN_IAT_SKEW"
-    assert excinfo.value.status_code == 401
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
+    assert claims.expires_at - now == timedelta(seconds=300)
 
 
 def test_offline_token_scope_is_bound_to_page():

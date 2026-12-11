@@ -34,7 +34,7 @@ def test_approve_publishes_reviewed_draft(client):
     approved = S.approve_page(client, page)
     published = approved["page"]
     assert published["status"] == "published"
-    assert published["live_version"] == published["version"]
+    assert published["live_version"] == published["published_version"] == 1
     assert published["published_at"] is not None
     assert approved["revalidate"]["status"] == "delivered"
     live = client.get(f"/api/site-pages/{S.SITE_ID}/membership")
@@ -166,7 +166,7 @@ def test_rollback_conflict_carries_conflict_type(client):
     """回滚也是先版本后状态：陈旧 version → version 冲突；版本正确时回滚本身合法（200 生成新草稿）。"""
     page = S.create_page(client)
     page = S.approve_page(client, S.submit_page(client, page))["page"]
-    url = f"/api/site-admin/pages/{page['id']}/rollback/{page['version']}"
+    url = f"/api/site-admin/pages/{page['id']}/rollback/{page['live_version']}"
     stale = client.post(url, json={"version": page["version"] + 9}, headers=S.auth()).json()["detail"]
     current = client.post(url, json={"version": page["version"]}, headers=S.auth())
     assert stale["conflict_type"] == "version" and stale["code"] == "VERSION_CONFLICT"

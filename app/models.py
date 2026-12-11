@@ -56,11 +56,12 @@ class SitePage(BusinessMixin, Base):
       Index("ux_site_page_slug", "site_id", "slug", unique=True, postgresql_where=text("deleted_at IS NULL")),
   )
 
+  lock_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)  # 乐观锁号：每次成功写 +1，仅用于并发控制
+  published_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # 已发布版本号：每次成功发布 +1，连续不跳号
   slug: Mapped[str] = mapped_column(String(160), nullable=False)
   title: Mapped[str] = mapped_column(String(200), nullable=False)
   summary: Mapped[str | None] = mapped_column(Text)
   status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
-  version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)  # 乐观锁号
   live_version: Mapped[int | None] = mapped_column(Integer)  # 线上指向哪一条 revision（唯一事实来源）
   published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
   last_rejection_reason: Mapped[str | None] = mapped_column(Text)
@@ -96,11 +97,12 @@ class SitePageRevision(BusinessMixin, Base):
   page_id: Mapped[uuid.UUID] = mapped_column(
       PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), nullable=False, index=True
   )
-  version: Mapped[int] = mapped_column(Integer, nullable=False)
+  version: Mapped[int] = mapped_column(Integer, nullable=False)  # 已发布版本号：1..n 连续，只由成功发布推进
   title: Mapped[str] = mapped_column(String(200), nullable=False)
   summary: Mapped[str | None] = mapped_column(Text)
   blocks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
   source: Mapped[str] = mapped_column(String(16), nullable=False, default="publish")
+  status: Mapped[str] = mapped_column(String(16), nullable=False, default="published")
   note: Mapped[str | None] = mapped_column(String(200))
   published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

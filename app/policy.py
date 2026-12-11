@@ -125,9 +125,9 @@ def check_rollback_target(target_version: int, published_versions: Iterable[int]
     raise PolicyError(404, "REVISION_NOT_FOUND", f"页面不存在版本 {target_version} 的已发布快照",
                       {"version": target_version, "published_versions": published})
 
-def publish_versions(current_version: int) -> tuple[int, int]:
-  """approve 时页面级 version 与线上 live_version 取同一个新值。"""
-  return current_version, current_version + 1
+def next_published_version(published_version: int) -> int:
+  """每次成功发布把「已发布版本号」+1；回滚只改 live_version 指针，不消耗该号，故发布号连续不跳号。"""
+  return published_version + 1
 
 def check_preview_window(ttl: Any, max_window: int = PREVIEW_MAX_WINDOW_SECONDS) -> float:
   """预览令牌窗口：1..1800 秒之间（允许小数秒），超出即拒绝。"""

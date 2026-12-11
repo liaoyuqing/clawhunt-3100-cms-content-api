@@ -35,7 +35,7 @@ from app.preview import (  # noqa: E402
     verify_preview_token,
 )
 from app.policy import PolicyError, check_org, check_preview_window, check_rollback_target, check_transition  # noqa: E402
-from app.policy import check_version, enforce, next_status, permissions_for, publish_versions  # noqa: E402
+from app.policy import check_version, enforce, next_published_version, next_status, permissions_for  # noqa: E402
 from app.revalidate import RevalidateClient, page_public_path  # noqa: E402
 
 # 自检用的固定口令串，仅离线演示、不接任何服务
@@ -129,18 +129,14 @@ def too_long_forged():
         raise AssertionError("1801 秒令牌未被拒绝")
 
 
-def far_past_iat():
-    # 第 4 道判定：iat 早于校验方 600 秒（超 300 秒容差），exp 仍在未来 300 秒（不触发第 2、3 道）
+def old_iat_still_valid():
+    # 只由 exp 决定有效期：iat 落后 600 秒不拒，剩余寿命 = exp - now = 300 秒
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
                "iat": int(ISSUED_AT.timestamp()) - 600, "exp": int(ISSUED_AT.timestamp()) + 300}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    try:
-        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
-    except PreviewTokenError as exc:
-        assert exc.code == "PREVIEW_TOKEN_IAT_SKEW"
-    else:
-        raise AssertionError("iat 早于当前 3600 秒的令牌未被拒绝")
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
+    assert claims.expires_at - ISSUED_AT == timedelta(seconds=300)
 
 
 def future_iat():
@@ -324,7 +320,7 @@ def workflow_optimistic_lock():
         assert exc.as_detail()["current_version"] == 7 and exc.as_detail()["expected_version"] == 6
     else:
         raise AssertionError("落后 version 未被拒绝")
-    assert publish_versions(7) == (7, 8)
+    assert next_published_version(7) == 8
 
 
 def workflow_rollback_target():
@@ -393,9 +389,9 @@ def main() -> int:
         ("token scope: page A token on page B -> PREVIEW_TOKEN_SCOPE_MISMATCH", scope_mismatch),
         ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
-        ("far past iat (now-3600s) -> PREVIEW_TOKEN_IAT_SKEW", far_past_iat),
+        ("old iat (now-600s) still valid: expiry only from exp -> accepted", old_iat_still_valid),
         ("future iat (now+3600s) -> PREVIEW_TOKEN_NOT_YET_VALID", future_iat),
-        ("iat within 300s skew -> accepted", skew_within_tolerance),
+        ("older iat (-120s) accepted, remaining window 1680s", skew_within_tolerance),
         ("parse_ttl_seconds edges: 1 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
         ("revalidate body JSON + ts/nonce-bound sha256= signature", revalidate_body_and_header),
         ("revalidate runtime target swap -> rejected, no request", revalidate_target_rejected),

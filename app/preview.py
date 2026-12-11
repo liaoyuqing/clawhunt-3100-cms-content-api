@@ -19,8 +19,8 @@ MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
 MIN_TTL = Decimal(MIN_TTL_SECONDS)
 MAX_TTL = Decimal(MAX_TTL_SECONDS)
-# 校验端签发时刻合理性容差：iat 与校验方当前时钟相差超过该值即拒绝（容忍正常时钟漂移）。
-CLOCK_SKEW_SECONDS = 300
+# 只容忍「签发时刻超前」的正常时钟漂移；iat 落后不放宽也不额外拒绝：有效期只由 exp = iat + ttl 决定。
+CLOCK_SKEW_SECONDS = 60
 
 
 class PreviewTokenError(Exception):
@@ -101,7 +101,8 @@ def verify_preview_token(
 ) -> PreviewClaims:
   """校验签名、有效期与页面 scope；任何不合法都抛 PreviewTokenError。
 
-  page_id 非空时执行第 6 道判定：令牌只对签发时绑定的页面有效，跨页一律 401。
+  有效期只看 exp = iat + ttl：iat 落后只意味着剩余寿命变短，不构成拒绝理由。
+  page_id 非空时执行第 5 道判定：令牌只对签发时绑定的页面有效，跨页一律 401。
   """
   if now.tzinfo is None:
     now = now.replace(tzinfo=timezone.utc)
@@ -127,10 +128,10 @@ def verify_preview_token(
     )
   except (ValueError, KeyError, TypeError) as exc:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌内容不完整") from exc
-  # 校验端五道判定，顺序固定（判据互不重叠，改顺序不改变结果，但保持可读与可回归）：
+  # 校验端四道时间判定 + 一道 scope，顺序固定（判据互不重叠，改顺序不改变结果，但保持可读与可回归）：
   # 1) exp 必须晚于 iat，2) 签发时长不得超过 30 分钟，3) 签发时刻不得超前容差，
-  # 4) 绝对过期，5) 签发时刻不得落后容差。第 2、3、5 道不依赖签发接口，任何构建签出的令牌都过同一套闸门。
-  # 第 3 道（iat 超前）必须在第 4 道之前：否则一个"有效期起点在未来"的令牌会先被判成已过期。
+  # 4) 绝对过期。第 2、3 道不依赖签发接口，任何构建签出的令牌都过同一套闸门。
+  # 不设「iat 落后即拒」：有效与否只由 exp 决定，时钟落后只让令牌寿命变短。
   if claims.expires_at <= claims.issued_at:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌有效期不合法（exp 必须晚于 iat）")
   if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
@@ -140,8 +141,6 @@ def verify_preview_token(
     raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, f"预览令牌签发时刻晚于当前时间 {CLOCK_SKEW_SECONDS} 秒以上，拒绝使用")
   if now >= claims.expires_at:
     raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "预览令牌已过期")
-  if claims.issued_at < now - skew:
-    raise PreviewTokenError("PREVIEW_TOKEN_IAT_SKEW", 401, f"预览令牌签发时刻早于当前时间 {CLOCK_SKEW_SECONDS} 秒以上，拒绝使用")
   if page_id is not None and claims.page_id != page_id:
     raise PreviewTokenError("PREVIEW_TOKEN_SCOPE_MISMATCH", 401, "预览令牌不能用于其他页面（scope 绑定 page_id）")
   return claims

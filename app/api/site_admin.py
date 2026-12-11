@@ -218,7 +218,7 @@ def issue_preview_token(
         page_id=page.id,
         org_id=page.org_id,
         site_id=page.site_id,
-        version=page.version,
+        version=page.lock_version,
         issued_at=now,
         ttl_seconds=float(ttl_seconds),
     )

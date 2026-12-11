@@ -278,11 +278,13 @@ def main() -> int:
         )
         approved_body = approved.json()
         check(
-            "approve and publish (v4)",
+            "approve and publish (lock v4 / pub v1)",
             approved.status_code == 200
             and approved_body["page"]["status"] == "published"
-            and approved_body["page"]["live_version"] == approved_body["page"]["version"],
-            f"HTTP {approved.status_code} live_version={approved_body['page']['live_version']}",
+            and approved_body["page"]["version"] == 4
+            and approved_body["page"]["live_version"] == 1
+            and approved_body["page"]["published_version"] == 1,
+            f"HTTP {approved.status_code} lock={approved_body['page']['version']} live_version={approved_body['page']['live_version']}",
         )
         check(
             "webhook received page path",
@@ -300,7 +302,11 @@ def main() -> int:
         )
 
         live = client.get(f"/api/site-pages/{SITE_ID}/membership")
-        check("live page readable", live.status_code == 200 and live.json()["title"] == "会员空间", f"HTTP {live.status_code} version={live.json()['version']}")
+        check(
+            "live page readable",
+            live.status_code == 200 and live.json()["title"] == "会员空间" and live.json()["version"] == 1,
+            f"HTTP {live.status_code} version={live.json()['version']}",
+        )
 
         token_response = client.post(
             f"/api/site-admin/pages/{page_id}/preview-token",
@@ -320,7 +326,7 @@ def main() -> int:
         )
 
         rolled = client.post(
-            f"/api/site-admin/pages/{page_id}/rollback/4",
+            f"/api/site-admin/pages/{page_id}/rollback/1",
             json={"version": 4},
             headers=auth(ADMIN),
         )
@@ -329,9 +335,11 @@ def main() -> int:
             "rollback creates draft, live unchanged",
             rolled.status_code == 200
             and rolled.json()["status"] == "draft"
-            and rolled.json()["live_version"] == 4
-            and after_live["version"] == 4,
-            f"draft_version={rolled.json()['version']} live_version={after_live['version']}",
+            and rolled.json()["version"] == 5
+            and rolled.json()["live_version"] == 1
+            and rolled.json()["published_version"] == 1
+            and after_live["version"] == 1,
+            f"draft_lock={rolled.json()['version']} live_version={after_live['version']}",
         )
 
         republished = client.post(
@@ -354,7 +362,11 @@ def main() -> int:
 
         revisions = client.get(f"/api/site-admin/pages/{page_id}/revisions", headers=auth(ADMIN))
         versions = [item["version"] for item in revisions.json()]
-        check("revisions list contains both publishes", revisions.status_code == 200 and 4 in versions and 7 in versions, f"versions={versions}")
+        check(
+            "revisions list contains both publishes",
+            revisions.status_code == 200 and sorted(versions) == [1, 2],
+            f"versions={versions}",
+        )
     finally:
         client.close()
         server.should_exit = True

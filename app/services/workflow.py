@@ -15,8 +15,8 @@ from ..policy import (
     check_org,
     check_rollback_target,
     enforce,
+    next_published_version,
     next_status,
-    publish_versions,
 )
 from ..schemas import RollbackIn, TransitionIn, media_refs_from_payload
 from ..security import StaffPrincipal
@@ -28,7 +28,7 @@ def _enforce(page: SitePage, staff: StaffPrincipal, action: str, expected: int) 
   """跨组织、权限、乐观锁与状态机判定全部交给 app/policy.py，真库与离线共用一套规则。"""
   try:
     check_org(page.org_id, staff.org_id)
-    enforce(action, page.status, page.version, expected, staff.permissions)
+    enforce(action, page.status, page.lock_version, expected, staff.permissions)
   except PolicyError as exc:
     raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
 
@@ -63,6 +63,7 @@ def _write_revision(
             summary=snapshot["summary"],
             blocks=snapshot["blocks"],
             source="publish",
+            status="published",
             note=f"版本 {version} 审核通过并发布",
             published_at=now,
             created_at=now,
@@ -78,7 +79,7 @@ def submit(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: Tr
     page = get_page(session, staff, page_id, for_update=True)
     _enforce(page, staff, "submit", body.version)
     page.status = next_status("submit")
-    page.version += 1
+    page.lock_version += 1
     page.updated_at = now
     session.flush()
     return page
@@ -88,12 +89,13 @@ def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
   page = get_page(session, staff, page_id, for_update=True)
   _enforce(page, staff, "approve", body.version)
   blocks = load_blocks(session, page.id)
-  _, new_version = publish_versions(page.version)
+  new_version = next_published_version(page.published_version)
   _write_revision(session, page, blocks, new_version, staff, now)
   page.live_version = new_version
+  page.published_version = new_version
   page.published_at = now
-  page.status = next_status("approve")
-  page.version = new_version
+  page.status = "published"
+  page.lock_version += 1
   page.updated_at = now
   page.last_rejection_reason = None
   session.flush()
@@ -109,7 +111,7 @@ def reject(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: Tr
     page.status = next_status("reject")
     page.last_rejection_reason = reason
     page.last_rejected_at = now
-    page.version += 1
+    page.lock_version += 1
     page.updated_at = now
     session.flush()
     return page
@@ -120,7 +122,7 @@ def archive(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
     _enforce(page, staff, "archive", body.version)
     page.status = next_status("archive")
     page.live_version = None
-    page.version += 1
+    page.lock_version += 1
     page.updated_at = now
     session.flush()
     return page
@@ -129,7 +131,7 @@ def archive(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: T
 def _resolve_snapshot(session: Session, page: SitePage, target_version: int) -> dict:
     """只按 site_page_revision 取快照：该表只存已发布版本，未发布的草稿从不进入。
 
-    version 是页面级单调计数器，每次成功发布时 +1；草稿编辑、提交、驳回、回滚也会推进它。
+    version 是「已发布版本号」，只在成功发布时 +1，连续不跳号；并发控制另有 page.lock_version。
     因此 request 里的 target_version 必须命中一条已发布记录，否则一律 404，绝不回退到草稿。
     """
     rows = published_versions(session, page)
@@ -192,7 +194,7 @@ def rollback(
     page.title = snapshot.get("title") or page.title
     page.summary = snapshot.get("summary")
     page.status = next_status("rollback")
-    page.version += 1
+    page.lock_version += 1
     page.updated_at = now
     page.last_rejection_reason = None
     session.flush()
