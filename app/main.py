@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from .api import public, site_admin
 from .api.deps import utc_now
-from .config import Settings
+from .config import Settings, get_settings
 from .db import build_engine, build_session_factory
 from .revalidate import RevalidateClient
 from .security import StaffDirectory, StubStaffDirectory
@@ -37,7 +37,8 @@ def create_app(
     clock=None,
     revalidate_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
-    settings = settings or Settings()
+    # 启动即校验：secret 只从环境变量读取，缺失/空白/占位值直接 RuntimeError，绝不使用默认密钥。
+    settings = settings or get_settings()
     engine = build_engine(settings)
     app = FastAPI(title="会员空间平台 · 官网内容管理接口", version="1.0.0", description=DESCRIPTION)
     app.state.settings = settings

@@ -37,14 +37,18 @@ tests/                 pytest 套件（自建一次性 schema）
 | --- | --- | --- |
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
-| `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
+| `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799（严格小于 30 分钟）；实现为 `ttl >= 1800` 即拒绝，1800 秒本身也拒绝 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
-| `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
+| `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
 | `SITE_STAFF_STUB` | 否 | 员工目录桩数据（JSON 数组），生产由 S2-IAM 替换 |
 
 `.env.example` 给出全部键名；仓库不提交 `.env`，也不保存任何真实凭据。
+
+**所有 secret 只从环境变量读取，代码里没有任何默认值。** 缺失、空白、少于 16 位或占位值
+（例如 `insecure-default-preview-secret`）都会在 `app/config.py::get_settings()` 的启动校验处
+直接抛 `RuntimeError`，进程拒绝启动；不存在“忘记设置环境变量就落到可预测默认密钥”的路径。
 
 ## 安装与启动
 
@@ -57,7 +61,7 @@ python -m venv .venv
 
 python -m pip install -r requirements.txt
 alembic upgrade head
-python -m uvicorn app.main:app --port 8080
+python -m uvicorn app.main:create_app --factory --port 8080
 ```
 
 上面的激活命令二选一；不想激活时直接调用虚拟环境里的解释器（POSIX 用 `.venv/bin/python`，
@@ -81,7 +85,7 @@ PowerShell 用 `.venv\Scripts\python.exe`），后续命令同理。数据库连
 ```bash
 python -m pip install -r requirements.txt pytest httpx
 python scripts/offline_selfcheck.py            # 进程内自检
-python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
+python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py tests/test_config.py -q
 ```
 
 预期输出（实测）：
@@ -95,7 +99,7 @@ OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
 ```
 
-即 22 项自检全 PASS、退出码 0；两个离线测试文件共 75 条用例全绿、退出码 0。
+即 22 项自检全 PASS、退出码 0；三个离线测试文件共 85 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -123,7 +127,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 220 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 230 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import secrets
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -12,12 +13,12 @@ sys.path.insert(0, str(ROOT))
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 
-# 导出只读路由表：固定一组非敏感配置，既不复用部署配置，也不连接数据库或出网。
+# 导出只读路由表：只给一次性随机占位（生成后即丢弃），不含任何仓库内硬编码密钥或运行时默认值。
 EXPORT_SETTINGS = Settings(
     database_url="postgresql+psycopg://export@db.invalid:5432/cms",
-    site_preview_secret="export-only-preview-secret-0001",
+    site_preview_secret=secrets.token_urlsafe(16),
     site_revalidate_url="https://site-revalidate.example.test/api/revalidate",
-    site_revalidate_secret="export-only-revalidate-secret-0001",
+    site_revalidate_secret=secrets.token_urlsafe(16),
 )
 
 
