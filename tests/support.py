@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -35,6 +37,12 @@ STAFF_ENTRIES = [
         "roles": ["site.admin"],
     },
 ]
+
+
+def sign_revalidate(secret: str, body: bytes, timestamp: str, nonce: str) -> str:
+    """与 app/revalidate.py 一致：签名原文 = 时间戳 + "." + nonce + "." + 请求体。"""
+    digest = hmac.new(secret.encode("utf-8"), f"{timestamp}.{nonce}.".encode("ascii") + body, hashlib.sha256).hexdigest()
+    return "sha256=" + digest
 
 
 def auth(token: str = ADMIN) -> dict[str, str]:

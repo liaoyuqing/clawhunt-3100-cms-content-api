@@ -179,18 +179,55 @@ def revalidate_body_and_header():
     seen: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.content
-        seen["header"] = request.headers.get("X-Revalidate-Signature")
+        seen["body"] = request.content
+        seen["timestamp"] = request.headers.get("X-Revalidate-Timestamp", "")
+        seen["nonce"] = request.headers.get("X-Revalidate-Nonce", "")
+        seen["signature"] = request.headers.get("X-Revalidate-Signature")
         return httpx.Response(200)
 
-    client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(handler))
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(handler),
+        clock=lambda: 1765000000.0,
+    )
     body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
     assert json.loads(body) == {"paths": ["/pages/pricing"], "page_id": str(PAGE_ID), "version": 7}
-    expected = "sha256=" + hmac.new(ZELF_CHECK_PHRASE.encode(), body, hashlib.sha256).hexdigest()
-    assert client.signature(body) == expected
+    assert client.signature(body, timestamp="1765000000", nonce="a" * 32) != client.signature(
+        body, timestamp="1765000000", nonce="b" * 32
+    )
     outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
     assert outcome.ok and outcome.status_code == 200
-    assert seen["path"] == body and seen["header"] == expected
+    assert seen["body"] == body and seen["timestamp"] == "1765000000"
+    expected = "sha256=" + hmac.new(
+        ZELF_CHECK_PHRASE.encode(), f"1765000000.{seen['nonce']}.".encode("ascii") + body, hashlib.sha256
+    ).hexdigest()
+    assert seen["signature"] == expected
+
+
+def revalidate_target_rejected():
+    """发送期二次校验：运行期把目标改成 http 或内网 IP → 直接拒发，transport 不收到请求。"""
+    seen: list[httpx.Request] = []
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),
+    )
+    for target in ("http://hooks.example.invalid/rebuild", "https://169.254.169.254/rebuild"):
+        client._url = target
+        outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+        assert outcome.ok is False and "revalidate target rejected" in outcome.error, outcome
+    assert seen == []
+
+
+def revalidate_redirect_rejected():
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(lambda request: httpx.Response(307, headers={"Location": "https://evil.invalid/x"})),
+    )
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is False and outcome.status_code == 307 and "redirect" in outcome.error
 
 
 def revalidate_failure():
@@ -299,7 +336,9 @@ def main() -> int:
         ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
         ("parse_ttl_seconds edges: 1 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
-        ("revalidate body JSON + sha256= signature header", revalidate_body_and_header),
+        ("revalidate body JSON + ts/nonce-bound sha256= signature", revalidate_body_and_header),
+        ("revalidate runtime target swap -> rejected, no request", revalidate_target_rejected),
+        ("revalidate 307 -> redirect rejected", revalidate_redirect_rejected),
         ("revalidate 500 -> DeliveryOutcome.ok=False", revalidate_failure),
         ("workflow policy: draft -> in_review -> published -> rollback", workflow_transitions),
         ("workflow policy: illegal transitions -> 409 INVALID_STATE", workflow_illegal_transition),

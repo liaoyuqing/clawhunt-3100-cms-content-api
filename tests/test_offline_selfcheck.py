@@ -136,17 +136,50 @@ def test_offline_revalidate_body_and_signature_header():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["body"] = request.content
+        seen["timestamp"] = request.headers.get("X-Revalidate-Timestamp")
+        seen["nonce"] = request.headers.get("X-Revalidate-Nonce")
         seen["signature"] = request.headers.get("X-Revalidate-Signature")
         return httpx.Response(200)
 
-    client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(handler))
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(handler),
+        clock=lambda: 1765000000.0,
+    )
     body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
     assert json.loads(body) == {"paths": ["/pages/pricing"], "page_id": str(PAGE_ID), "version": 7}
-    expected = "sha256=" + hmac.new(ZELF_CHECK_PHRASE.encode(), body, hashlib.sha256).hexdigest()
-    assert client.signature(body) == expected
     outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
     assert outcome.ok is True and outcome.status_code == 200
-    assert seen["body"] == body and seen["signature"] == expected
+    expected = "sha256=" + hmac.new(
+        ZELF_CHECK_PHRASE.encode(), f"1765000000.{seen['nonce']}.".encode("ascii") + body, hashlib.sha256
+    ).hexdigest()
+    assert seen["body"] == body and seen["timestamp"] == "1765000000" and seen["signature"] == expected
+    assert len(str(seen["nonce"])) == 32
+    assert client.signature(body, timestamp="1", nonce="a" * 32) != client.signature(body, timestamp="1", nonce="b" * 32)
+
+
+def test_offline_revalidate_target_swap_is_rejected_without_request():
+    seen: list[httpx.Request] = []
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),
+    )
+    client._url = "https://10.0.0.5/rebuild"
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is False and "revalidate target rejected" in outcome.error
+    assert seen == []
+
+
+def test_offline_revalidate_redirect_is_not_followed():
+    client = RevalidateClient(
+        "https://hooks.example.invalid/rebuild",
+        ZELF_CHECK_PHRASE,
+        transport=httpx.MockTransport(lambda request: httpx.Response(302, headers={"Location": "https://evil.invalid/x"})),
+    )
+    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    assert outcome.ok is False and "redirect" in outcome.error
 
 
 def test_offline_revalidate_server_error_is_not_ok():
@@ -189,7 +222,7 @@ def test_offline_selfcheck_script_reports_all_checks_passing():
     assert completed.returncode == 0, completed.stdout + completed.stderr
     lines = completed.stdout.strip().splitlines()
     assert "[FAIL]" not in completed.stdout
-    assert lines[-2] == "[offline-selfcheck] PASS 16 checks"
+    assert lines[-2] == "[offline-selfcheck] PASS 18 checks"
     assert lines[-1] == "OFFLINE_SELFCHECK_EXIT=0"
 
 

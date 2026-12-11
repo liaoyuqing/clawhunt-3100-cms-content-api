@@ -1,14 +1,18 @@
-"""官网前端「按路径重新生成」客户端：请求体 HMAC 签名，HTTP 客户端可注入。"""
+"""官网前端「按路径重新生成」客户端：请求体 HMAC 签名、时间戳 + nonce 防重放，HTTP 客户端可注入。"""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import time
 import uuid
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
+
+from .config import RevalidateUrlError, check_revalidate_url
 
 
 def page_public_path(slug: str) -> str:
@@ -23,6 +27,8 @@ class DeliveryOutcome:
 
 
 class RevalidateClient:
+    """出站只允许 https 公网域名；发送前复检目标、不跟随重定向、签名绑定时间戳与 nonce。"""
+
     def __init__(
         self,
         url: str,
@@ -30,11 +36,17 @@ class RevalidateClient:
         *,
         timeout: float = 5.0,
         transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._url = url
         self._secret = secret.encode("utf-8")
         self._timeout = timeout
         self._transport = transport
+        self._clock = clock
+
+    @property
+    def url(self) -> str:
+        return self._url
 
     def build_body(self, paths: list[str], page_id: uuid.UUID, version: int) -> bytes:
         return json.dumps(
@@ -43,17 +55,42 @@ class RevalidateClient:
             ensure_ascii=False,
         ).encode("utf-8")
 
-    def signature(self, body: bytes) -> str:
-        return "sha256=" + hmac.new(self._secret, body, hashlib.sha256).hexdigest()
+    def _signing_text(self, timestamp: str, nonce: str, body: bytes) -> bytes:
+        """签名原文 = 时间戳 + "." + nonce + "." + 请求体：时间戳与 nonce 被绑定，旧报文无法原样重放。"""
+        return f"{timestamp}.{nonce}.".encode("ascii") + body
+
+    def signature(self, body: bytes, *, timestamp: str, nonce: str) -> str:
+        digest = hmac.new(self._secret, self._signing_text(timestamp, nonce, body), hashlib.sha256).hexdigest()
+        return "sha256=" + digest
+
+    def check_target(self) -> str | None:
+        """发送期二次校验：运行期被改成 http / 内网 / IP 字面量时返回拒绝原因，不发请求。"""
+        try:
+            check_revalidate_url(self._url)
+        except RevalidateUrlError as exc:
+            return f"revalidate target rejected: {exc.error_code}"
+        return None
 
     def send(self, paths: list[str], page_id: uuid.UUID, version: int) -> DeliveryOutcome:
+        rejected = self.check_target()
+        if rejected is not None:
+            return DeliveryOutcome(ok=False, status_code=None, error=rejected)
         body = self.build_body(paths, page_id, version)
-        headers = {"Content-Type": "application/json", "X-Revalidate-Signature": self.signature(body)}
+        timestamp = str(int(self._clock()))
+        nonce = uuid.uuid4().hex
+        headers = {
+            "Content-Type": "application/json",
+            "X-Revalidate-Timestamp": timestamp,
+            "X-Revalidate-Nonce": nonce,
+            "X-Revalidate-Signature": self.signature(body, timestamp=timestamp, nonce=nonce),
+        }
         try:
-            with httpx.Client(transport=self._transport, timeout=self._timeout) as client:
+            with httpx.Client(transport=self._transport, timeout=self._timeout, follow_redirects=False) as client:
                 response = client.post(self._url, content=body, headers=headers)
         except httpx.HTTPError as exc:
             return DeliveryOutcome(ok=False, status_code=None, error=f"{type(exc).__name__}: {exc}")
+        if response.is_redirect or 300 <= response.status_code < 400:
+            return DeliveryOutcome(ok=False, status_code=response.status_code, error="redirect rejected")
         if 200 <= response.status_code < 300:
             return DeliveryOutcome(ok=True, status_code=response.status_code, error=None)
         return DeliveryOutcome(ok=False, status_code=response.status_code, error=f"webhook 返回 {response.status_code}")

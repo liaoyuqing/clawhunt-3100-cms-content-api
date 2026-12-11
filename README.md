@@ -39,7 +39,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
 | `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1800（恰好 30 分钟）；实现为 `ttl > 1800` 才拒绝 |
-| `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址 |
+| `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
 | `SITE_STAFF_STUB` | 否 | 员工目录桩数据（JSON 数组），生产由 S2-IAM 替换 |
@@ -126,7 +126,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：全绿（进度行 `[100%]`，当前 156 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
    **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
-   预期：14 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
+   预期：15 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
    步骤名与响应摘要均为 ASCII（如 `[PASS] preview token reads draft (no version key)  keys=[...]`），便于在不同代码页的终端里对齐取证。
    冒烟同样自建一次性 schema 并先 `DROP TABLE` 再 `DROP SCHEMA`（不带级联）。
 
@@ -222,8 +222,22 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 ## 发布后重新生成
 
-`approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体 `{paths, page_id, version}`，
-`paths` 为受影响页面路径（`/pages/{slug}`）；请求头 `X-Revalidate-Signature` 取 `sha256=` 加请求体的 HMAC-SHA256 十六进制摘要。
+`approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体 `{paths, page_id, version}`，`paths` 为受影响页面路径（`/pages/{slug}`）。
+
+出站安全边界（防 SSRF / 开放重定向 / 重放）：
+
+- **启动期**：`SITE_REVALIDATE_URL` 经 `app/config.py::check_revalidate_url` 校验，不合规直接 `ValidationError` 启动失败，
+  错误码带在消息里：`REVALIDATE_URL_NOT_HTTPS` / `REVALIDATE_URL_USERINFO` / `REVALIDATE_URL_IP_LITERAL` /
+  `REVALIDATE_URL_QUERY` / `REVALIDATE_URL_FORBIDDEN_HOST`。约束是 https、必须带主机、无 `user:pass@`、
+  不得是 IP 字面量（回环 / 私有 / 链路本地 169.254.169.254 / `::1` / `fc00::` / `fe80::` 全在这一档）、
+  不得是 `localhost` 一类保留名、不得带 query 或 fragment。
+- **发送期**：`RevalidateClient.send` 先复检 `self._url`，运行期被改成被禁值则直接返回
+  `ok=False, error="revalidate target rejected: <错误码>"`，一个字节都不出网。
+- **不跟随重定向**：`httpx.Client(follow_redirects=False)`，响应是 3xx 时记
+  `ok=False, error="redirect rejected"` 并保留响应码。
+- **防重放**：请求头带 `X-Revalidate-Timestamp`（UTC 秒）与 `X-Revalidate-Nonce`（uuid4 hex），
+  签名原文为 `f"{timestamp}.{nonce}." + body`，再取 `sha256=` + HMAC-SHA256 十六进制摘要放进
+  `X-Revalidate-Signature`；接收端须按同一原文验签并自行拒绝过期时间戳与用过的 nonce。
 
 投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数）。webhook 失败不回滚发布，
 接口仍返回 200 并在 `revalidate.status` 标为 `failed`，可用 `POST /api/site-admin/pages/{page_id}/revalidate` 重试。

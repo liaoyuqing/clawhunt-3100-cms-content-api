@@ -4,8 +4,9 @@
   1. 在 DATABASE_URL 指向的实例上建一次性 schema（默认随机名，可用 SMOKE_SCHEMA 指定）；
   2. 对该 schema 执行 alembic upgrade head 建表（等价于 alembic upgrade head）；
   3. 用 SMOKE_HOST 的回环地址起 uvicorn（等价于 python -m uvicorn app.main:app），
-     另起一个进程内 webhook 接收器并把它注入 SITE_REVALIDATE_URL；
-  4. 依次跑 14 项断言，全部通过打印 SMOKE RESULT: PASS；
+     另起一个进程内 webhook 接收器，并经 MockTransport 把出站 revalidate 请求转投给它
+     （SITE_REVALIDATE_URL 仍必须是 https 公网域名，回环地址不满足启动期校验）；
+  4. 依次跑 15 项断言，全部通过打印 SMOKE RESULT: PASS；
   5. 结束后先 DROP TABLE 清空该 schema，再 DROP SCHEMA（不带级联），不碰默认 schema。
 
 必填环境变量（只给键名，值由运行时注入）：
@@ -43,6 +44,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.config import Settings  # noqa: E402
+
+# 出站目标必须是 https 公网域名（启动期校验），实际请求由 MockTransport 转投到本地接收器
+SMOKE_REVALIDATE_URL = "https://site-revalidate.smoke.test/api/revalidate"
 from app.main import create_app  # noqa: E402
 from app.security import StubStaffDirectory  # noqa: E402
 
@@ -73,12 +77,19 @@ class WebhookReceiver(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         signature = self.headers.get("X-Revalidate-Signature", "")
-        expected = "sha256=" + hmac.new(self.signing_key.encode(), raw, hashlib.sha256).hexdigest()
+        timestamp = self.headers.get("X-Revalidate-Timestamp", "")
+        nonce = self.headers.get("X-Revalidate-Nonce", "")
+        # 签名原文 = 时间戳 + "." + nonce + "." + 请求体（与 app/revalidate.py 一致）
+        expected = "sha256=" + hmac.new(
+            self.signing_key.encode(), f"{timestamp}.{nonce}.".encode("ascii") + raw, hashlib.sha256
+        ).hexdigest()
         self.calls.append(
             {
                 "path": self.path,
                 "body": json.loads(raw) if raw else None,
                 "signature_ok": hmac.compare_digest(signature, expected),
+                "timestamp": timestamp,
+                "nonce": nonce,
             }
         )
         payload = b'{"revalidated": true}'
@@ -165,15 +176,24 @@ def main() -> int:
     threading.Thread(target=receiver.serve_forever, daemon=True).start()
 
     base = f"http://[{host}]" if ":" in host else f"http://{host}"
+    # 接收器绑在回环地址上，而出站目标必须是 https 公网域名：Settings 走带校验的构造，
+    # 客户端在 create_app 之后注入指向接收器的 MockTransport，真实签名与请求头仍由被测代码产生。
     settings = Settings(
         database_url=database_url,
         db_schema=schema,
         site_preview_secret=preview_key,
-        site_revalidate_url=f"{base}:{receiver_port}/api/revalidate",
+        site_revalidate_url=SMOKE_REVALIDATE_URL,
         site_revalidate_secret=signing_key,
         preview_ttl_seconds=1800,
     )
-    app = create_app(settings, staff_directory=make_staff())
+
+    def to_receiver(request: httpx.Request) -> httpx.Response:
+        target = f"{base}:{receiver_port}{request.url.path}"
+        with httpx.Client(timeout=10) as relay:
+            forwarded = relay.post(target, content=request.content, headers=dict(request.headers))
+        return httpx.Response(forwarded.status_code, content=forwarded.content)
+
+    app = create_app(settings, staff_directory=make_staff(), revalidate_transport=httpx.MockTransport(to_receiver))
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=0, log_level="warning", lifespan="on"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -270,6 +290,13 @@ def main() -> int:
             and WebhookReceiver.calls[0]["body"]["paths"] == ["/pages/membership"]
             and WebhookReceiver.calls[0]["signature_ok"],
             f"paths={WebhookReceiver.calls[0]['body']['paths']} signature_ok={WebhookReceiver.calls[0]['signature_ok']}",
+        )
+        check(
+            "webhook carries timestamp and nonce bound into signature",
+            len(WebhookReceiver.calls[0]["timestamp"]) == 10
+            and len(WebhookReceiver.calls[0]["nonce"]) == 32
+            and WebhookReceiver.calls[0]["signature_ok"],
+            f"ts={WebhookReceiver.calls[0]['timestamp']} nonce_len={len(WebhookReceiver.calls[0]['nonce'])}",
         )
 
         live = client.get(f"/api/site-pages/{SITE_ID}/membership")

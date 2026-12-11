@@ -10,9 +10,8 @@ import httpx
 from tests import support as S
 
 
-def _signature(raw: bytes) -> str:
-    digest = hmac.new(S.REVALIDATE_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-    return "sha256=" + digest
+def _signature(raw: bytes, call: dict) -> str:
+    return S.sign_revalidate(S.REVALIDATE_SECRET, raw, call["headers"]["x-revalidate-timestamp"], call["headers"]["x-revalidate-nonce"])
 
 
 def test_publish_notifies_webhook_with_page_path(client, revalidate):
@@ -26,7 +25,7 @@ def test_publish_notifies_webhook_with_page_path(client, revalidate):
     assert call["json"]["paths"] == ["/pages/membership"]
     assert call["json"]["page_id"] == page["id"]
     assert call["json"]["version"] == approved["page"]["live_version"]
-    assert call["headers"]["x-revalidate-signature"] == _signature(call["raw"])
+    assert call["headers"]["x-revalidate-signature"] == _signature(call["raw"], call)
     assert approved["revalidate"]["status"] == "delivered"
     assert approved["revalidate"]["response_status"] == 200
 
@@ -98,3 +97,122 @@ def test_retry_on_unpublished_page_returns_409(client):
     )
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "INVALID_STATE"
+
+# ---------- 出站安全边界（第 15 轮） ----------
+
+import uuid as _uuid
+
+import pytest
+import pydantic
+
+from app.config import Settings, check_revalidate_url
+from app.revalidate import DeliveryOutcome, RevalidateClient
+from app.config import RevalidateUrlError
+
+
+def _settings(**overrides):
+    base = {
+        "database_url": "postgresql+psycopg://staff@db.example.invalid/cms",
+        "site_preview_secret": "preview-secret-for-tests-0001",
+        "site_revalidate_secret": "revalidate-secret-for-tests-01",
+        "site_revalidate_url": S.REVALIDATE_URL,
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+@pytest.mark.parametrize(
+    ("url", "error_code"),
+    [
+        ("http://site-revalidate.test/api/revalidate", "REVALIDATE_URL_NOT_HTTPS"),
+        ("https://user:pass@site-revalidate.test/api/revalidate", "REVALIDATE_URL_USERINFO"),
+        ("https://127.0.0.1/api/revalidate", "REVALIDATE_URL_IP_LITERAL"),
+        ("https://10.0.0.5/api/revalidate", "REVALIDATE_URL_IP_LITERAL"),
+        ("https://169.254.169.254/latest/meta-data", "REVALIDATE_URL_IP_LITERAL"),
+        ("https://192.168.1.10/api/revalidate", "REVALIDATE_URL_IP_LITERAL"),
+        ("https://[::1]/api/revalidate", "REVALIDATE_URL_IP_LITERAL"),
+        ("https://site-revalidate.test/api/revalidate?a=1", "REVALIDATE_URL_QUERY"),
+        ("https://site-revalidate.test/api/revalidate#frag", "REVALIDATE_URL_QUERY"),
+        ("https://localhost:8443/api/revalidate", "REVALIDATE_URL_FORBIDDEN_HOST"),
+    ],
+)
+def test_settings_reject_unsafe_revalidate_url(url, error_code):
+    """启动期：不合规的 SITE_REVALIDATE_URL 直接让 Settings 构造失败，且不留默认值。"""
+    with pytest.raises(pydantic.ValidationError) as excinfo:
+        _settings(site_revalidate_url=url)
+    assert f"[{error_code}]" in str(excinfo.value)
+    with pytest.raises(RevalidateUrlError) as direct:
+        check_revalidate_url(url)
+    assert direct.value.error_code == error_code
+
+
+def test_settings_accept_public_https_revalidate_url():
+    assert _settings().site_revalidate_url == S.REVALIDATE_URL
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://site-revalidate.test/api/revalidate", "https://169.254.169.254/latest/meta-data", "https://user:pass@site-revalidate.test/x"],
+)
+def test_runtime_target_swap_is_blocked_before_any_request(url):
+    """发送期：URL 被运行期改成被禁值 → ok=False，且 MockTransport 一次都没被调用。"""
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"revalidated": True})
+
+    client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
+    client._url = url
+    outcome = client.send(["/pages/membership"], _uuid.UUID(int=1), 7)
+    assert outcome.ok is False and "revalidate target rejected" in outcome.error
+    assert seen == []
+
+
+def test_redirect_response_is_rejected_not_followed():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.test/steal"})
+
+    client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
+    outcome = client.send(["/pages/membership"], _uuid.UUID(int=1), 7)
+    assert outcome.ok is False and outcome.status_code == 302
+    assert "redirect" in outcome.error
+
+
+def test_signature_binds_timestamp_and_nonce():
+    seen = {}
+    page_id = _uuid.UUID(int=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["headers"] = dict(request.headers)
+        seen["raw"] = request.content
+        return httpx.Response(200, json={"revalidated": True})
+
+    client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler), clock=lambda: 1765000000.25)
+    assert client.send(["/pages/pricing"], page_id, 9).ok is True
+    headers = seen["headers"]
+    expected = "sha256=" + hmac.new(
+        S.REVALIDATE_SECRET.encode(),
+        f"1765000000.{headers['x-revalidate-nonce']}.".encode("ascii") + seen["raw"],
+        hashlib.sha256,
+    ).hexdigest()
+    assert headers["x-revalidate-timestamp"] == "1765000000"
+    assert len(headers["x-revalidate-nonce"]) == 32 and int(headers["x-revalidate-nonce"], 16) >= 0
+    assert headers["x-revalidate-signature"] == expected
+    body = client.build_body(["/pages/pricing"], page_id, 9)
+    assert client.signature(body, timestamp="1765000000", nonce="a" * 32) != client.signature(
+        body, timestamp="1765000000", nonce="b" * 32
+    )
+
+
+def test_nonce_differs_between_two_sends():
+    nonces = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonces.append(request.headers["x-revalidate-nonce"])
+        return httpx.Response(200, json={"revalidated": True})
+
+    client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
+    client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
+    client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
+    assert len(set(nonces)) == 2
