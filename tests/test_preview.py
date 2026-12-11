@@ -36,6 +36,10 @@ def _published(client, *, slug="membership", title="会员空间介绍", blocks=
     return S.publish_page(client, page)["page"]
 
 
+
+def _preview(client, page_id, token):
+    return client.get(f"/api/site-preview/{page_id}", headers={"X-Preview-Token": token})
+
 def test_preview_token_returns_published_snapshot_not_draft(client):
     """安全：预览只读已发布快照；回滚后在工作区改草稿，预览仍是线上版本。"""
     page = _published(client, blocks=[S.hero_block("已发布首屏")])
@@ -50,7 +54,7 @@ def test_preview_token_returns_published_snapshot_not_draft(client):
     assert issued.status_code == 200
     body = issued.json()
     assert body["expires_at"] > body["issued_at"]
-    preview = client.get(f"/api/site-preview/{page['id']}?token={body['token']}")
+    preview = _preview(client, page['id'], body['token'])
     assert preview.status_code == 200
     published = preview.json()
     assert published["status"] == "published"
@@ -217,7 +221,7 @@ def test_draft_preview_returns_404_without_content(client):
     page = S.create_page(client)
     page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
     token = _issue(client, page).json()["token"]
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 404
     assert preview.json()["detail"]["code"] == "PAGE_NOT_PUBLISHED"
     assert "草稿首屏" not in preview.text
@@ -228,7 +232,7 @@ def test_in_review_page_is_not_previewable(client):
     page = S.create_page(client)
     page = S.submit_page(client, page)
     issued = _issue(client, page).json()
-    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    preview = _preview(client, page['id'], issued['token'])
     assert preview.status_code == 404
     assert preview.json()["detail"]["code"] == "PAGE_NOT_PUBLISHED"
 
@@ -238,7 +242,7 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
     page = S.create_page(client)
     issued = _issue(client, page).json()
     clock.advance(minutes=31)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    preview = _preview(client, page['id'], issued['token'])
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_EXPIRED"
 
@@ -248,7 +252,7 @@ def test_preview_token_valid_before_expiry(client, clock):
     issued = _issue(client, page).json()
     # 推进 290 秒：仍在 1799 秒窗口内，iat 落后只是剩余寿命变短，不影响放行。
     clock.advance(minutes=4, seconds=50)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
+    preview = _preview(client, page['id'], issued['token'])
     assert preview.status_code == 200
 
 
@@ -257,7 +261,7 @@ def test_preview_token_rejects_tampering(client):
     token = _issue(client, page).json()["token"]
     head, payload, signature = token.rsplit(".", 2)
     flipped = signature[:-2] + ("aa" if signature[-2:] != "aa" else "bb")
-    preview = client.get(f"/api/site-preview/{page['id']}?token={head}.{payload}.{flipped}")
+    preview = _preview(client, page['id'], f"{head}.{payload}.{flipped}")
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
@@ -266,7 +270,7 @@ def test_preview_token_is_scoped_to_one_page(client):
     first = S.create_page(client, slug="membership", title="会员空间介绍")
     second = S.create_page(client, slug="pricing", title="内部价格表")
     token = _issue(client, first).json()["token"]
-    preview = client.get(f"/api/site-preview/{second['id']}?token={token}")
+    preview = _preview(client, second['id'], token)
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_SCOPE_MISMATCH"
     assert "内部价格表" not in preview.text and "pricing" not in preview.text
@@ -275,7 +279,7 @@ def test_preview_token_is_scoped_to_one_page(client):
 def test_preview_token_reads_its_own_page(client):
     page = _published(client)
     token = _issue(client, page).json()["token"]
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
@@ -288,7 +292,7 @@ def test_preview_payload_binds_org_and_response_still_has_site(client):
     assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid", "nonce"}
     assert payload["kid"] == "v1" and len(payload["nonce"]) == 32
     assert payload["org"] == str(S.ORG_ID) and "sid" not in payload
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["site_id"] == str(S.SITE_ID)
 
@@ -301,7 +305,7 @@ def test_payload_without_page_id_is_rejected(client, clock):
                "iat": int(now.timestamp()), "exp": int(now.timestamp()) + 600}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    preview = client.get(f"/api/site-preview/{page['id']}?token={TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}")
+    preview = _preview(client, page['id'], f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}")
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
@@ -314,7 +318,7 @@ def test_tampered_page_id_in_payload_is_rejected(client):
     payload = json.loads(_b64url_decode(body))
     payload["pid"] = str(second["id"])
     forged = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    preview = client.get(f"/api/site-preview/{second['id']}?token={head}.{forged}.{signature}")
+    preview = _preview(client, second['id'], f"{head}.{forged}.{signature}")
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
@@ -331,12 +335,12 @@ def test_scope_binding_survives_rollback_and_publish(client):
     )
     assert rolled.status_code == 200, rolled.text
     token2 = _issue(client, rolled.json()).json()["token"]
-    assert client.get(f"/api/site-preview/{page['id']}?token={token2}").status_code == 200
-    assert client.get(f"/api/site-preview/{other['id']}?token={token2}").status_code == 401
+    assert _preview(client, page['id'], token2).status_code == 200
+    assert _preview(client, other['id'], token2).status_code == 401
     again = S.approve_page(client, S.submit_page(client, rolled.json()))["page"]
     assert again["version"] > page["version"]
     token3 = _issue(client, again).json()["token"]
-    assert client.get(f"/api/site-preview/{page['id']}?token={token3}").status_code == 200
+    assert _preview(client, page['id'], token3).status_code == 200
 
 
 def test_preview_token_signed_with_another_secret_is_invalid(client, clock, settings):
@@ -349,7 +353,7 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
         issued_at=clock(),
         ttl_seconds=1799,
     )
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
@@ -379,7 +383,7 @@ def test_token_signed_outside_api_at_or_over_thirty_minutes_is_rejected_at_verif
     page = S.create_page(client)
     page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
     token = _forge_token(page, clock(), ttl_seconds)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_TOO_LONG"
 
@@ -388,7 +392,7 @@ def test_token_signed_outside_api_at_1799_seconds_is_accepted(client, clock):
     """边界不误伤：exp-iat = 1799 的令牌仍可预览。"""
     page = _published(client)
     token = _forge_token(page, clock(), 1799)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
@@ -411,7 +415,7 @@ def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, cloc
     assert payload["exp"] - payload["iat"] == 1799
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=truth)
     assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
@@ -423,7 +427,7 @@ def test_token_with_old_iat_but_unexpired_is_accepted(client, clock):
     token = _forge_token(page, now - timedelta(seconds=900), 1799)
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=now)
     assert claims.expires_at - now == timedelta(seconds=899)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
@@ -433,7 +437,7 @@ def test_token_with_future_iat_is_rejected(client, clock):
     page = S.create_page(client)
     now = clock()
     token = _forge_token(page, now + timedelta(seconds=6), 1799)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_NOT_YET_VALID"
     inside = _forge_token(page, now + timedelta(seconds=5), 1799)
@@ -456,7 +460,7 @@ def test_token_within_skew_is_accepted(client, clock):
     page = _published(client)
     now = clock()
     token = _forge_token(page, now - timedelta(seconds=120), 1799)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
@@ -533,7 +537,7 @@ def test_preview_page_is_tenant_scoped_by_token(client, clock):
     page = S.create_page(client)
     token, _ = sign_preview_token(S.PREVIEW_SECRET, page_id=uuid.UUID(page["id"]),
         org_id=S.OTHER_ORG_ID, version=1, issued_at=clock(), ttl_seconds=1799)
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 404 and preview.json()["detail"]["code"] == "PAGE_NOT_FOUND"
 
 
@@ -546,7 +550,7 @@ def test_preview_response_does_not_expose_version(client):
     """预览响应体不得出现内部乐观锁 version；内容来自已发布快照。"""
     page = _published(client, blocks=[S.hero_block("已发布首屏")])
     token = _issue(client, page).json()["token"]
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     body = preview.json()
     assert "version" not in body
@@ -561,9 +565,9 @@ def test_preview_token_nonce_is_single_use(client):
     """安全：nonce 原子 INSERT 一次性消费；同一令牌重放必须 401。"""
     page = _published(client)
     token = _issue(client, page).json()["token"]
-    first = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    first = _preview(client, page['id'], token)
     assert first.status_code == 200
-    replay = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    replay = _preview(client, page['id'], token)
     assert replay.status_code == 401
     assert replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
 
@@ -577,12 +581,12 @@ def test_preview_key_rotation_uses_active_kid(client):
     token = _issue(client, page).json()["token"]
     payload = json.loads(_b64url_decode(token.split(".")[1]))
     assert payload["kid"] == "v2"
-    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
+    assert _preview(client, page['id'], token).status_code == 200
     old, _ = sign_preview_token(
         "old-secret-old-secret-old-secret",
         page_id=uuid.UUID(page["id"]), org_id=uuid.UUID(page["org_id"]),
         version=page["version"], issued_at=datetime.now(timezone.utc),
     )
-    rejected = client.get(f"/api/site-preview/{page['id']}?token={old}")
+    rejected = _preview(client, page['id'], old)
     assert rejected.status_code == 401
     assert rejected.json()["detail"]["code"] == "PREVIEW_TOKEN_KID_UNKNOWN"

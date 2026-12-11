@@ -14,13 +14,17 @@ def test_revalidate_once(client, monkeypatch):
         calls.append(paths)
         return DeliveryOutcome(True, 200, None)
     monkeypatch.setattr(client.app.state.revalidate_client, "send", fake)
-    page = S.publish_page(client, S.create_page(client))["page"]
-    assert page["status"] == "published" and len(calls) == 1
-def test_preview_draft_then_replay(client):
+    S.publish_page(client, S.create_page(client))
+    assert len(calls) == 1
+def test_preview_nonce_expiry(client, clock):
     page = S.put_blocks(client, S.create_page(client), [S.hero_block("草稿首屏")]).json()
-    token = client.post(f"/api/site-admin/pages/{page['id']}/preview-token", json={}, headers=S.auth()).json()["token"]
-    first = client.get(f"/api/site-preview/{page['id']}?token={token}")
-    assert first.status_code == 404 and first.json()["detail"]["code"] == "PAGE_NOT_PUBLISHED"
-    assert "草稿首屏" not in first.text
-    replay = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    t = lambda: client.post(f"/api/site-admin/pages/{page['id']}/preview-token", json={}, headers=S.auth()).json()["token"]
+    h = {"X-Preview-Token": t()}
+    first = client.get(f"/api/site-preview/{page['id']}", headers=h)
+    assert first.status_code == 404
+    replay = client.get(f"/api/site-preview/{page['id']}", headers=h)
     assert replay.status_code == 401 and replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
+    e = t()
+    clock.advance(seconds=1800)
+    x = client.get(f"/api/site-preview/{page['id']}", headers={"X-Preview-Token": e})
+    assert x.status_code == 401 and x.json()["detail"]["code"] == "PREVIEW_TOKEN_EXPIRED"

@@ -2417,7 +2417,7 @@
     },
     "/api/site-preview/{page_id}": {
       "get": {
-        "description": "纯令牌鉴权 + 一次性 nonce；只读 published_version 指向的已发布快照，草稿不出现。",
+        "description": "纯令牌鉴权 + 一次性 nonce；令牌走 X-Preview-Token 头，不进 URL；只读已发布快照，草稿不出现。",
         "operationId": "read_preview_page_api_site_preview__page_id__get",
         "parameters": [
           {
@@ -2431,12 +2431,12 @@
             }
           },
           {
-            "in": "query",
-            "name": "token",
+            "in": "header",
+            "name": "X-Preview-Token",
             "required": true,
             "schema": {
               "minLength": 1,
-              "title": "Token",
+              "title": "X-Preview-Token",
               "type": "string"
             }
           }

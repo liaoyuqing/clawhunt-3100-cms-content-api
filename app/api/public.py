@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -53,11 +53,11 @@ def read_live_page(
 def read_preview_page(
     page_id: uuid.UUID,
     request: Request,
-    token: str = Query(min_length=1),
+    token: str = Header(min_length=1, alias="X-Preview-Token"),
     session: Session = Depends(get_session),
     clock: Callable[[], datetime] = Depends(get_clock),
 ) -> PreviewPageOut:
-    """纯令牌鉴权 + 一次性 nonce；只读 published_version 指向的已发布快照，草稿不出现。"""
+    """纯令牌鉴权 + 一次性 nonce；令牌走 X-Preview-Token 头，不进 URL；只读已发布快照，草稿不出现。"""
     settings = request.app.state.settings
     try:
         claims = verify_preview_token(

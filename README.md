@@ -158,7 +158,7 @@ OFFLINE_SELFCHECK_EXIT=0
 | POST | `/api/site-admin/pages/{page_id}/revalidate` | 重试重新生成 |
 | POST/GET | `/api/site-admin/media` | 登记与查询素材，维护引用计数 |
 | GET | `/api/site-pages/{site_id}/{slug}` | 线上页面（免登录） |
-| GET | `/api/site-preview/{page_id}?token=` | 预览页：只凭签名令牌，读已发布快照，按令牌内 org_id 与 nonce 隔离 |
+| GET | `/api/site-preview/{page_id}` | 预览页：只凭签名令牌（`X-Preview-Token` 头），读已发布快照，按令牌内 org_id 与 nonce 隔离 |
 
 完整契约见 `docs/api/openapi.json`，可重新生成：
 
@@ -215,7 +215,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 8 个字段：
 `v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时的 lock_version）、`iat`、`exp`、`kid`（密钥 id）、`nonce`（一次性随机串）。
 `site_id` 不写入令牌，需要时由服务端从页面记录取（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
-读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、严格小于 1800 秒的有效期、`page_id` scope 与 nonce 一次性消费；
+读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、严格小于 1800 秒的有效期、`page_id` scope 与 nonce 一次性消费；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
 内容只取 `published_version` 指向的已发布快照；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
 同一 nonce 第二次到达在内容读取前返回 `401 PREVIEW_TOKEN_REPLAYED`。
