@@ -27,7 +27,7 @@ app/
   security.py           员工身份与内容权限
 migrations/             Alembic 迁移
 scripts/export_openapi.py  导出 OpenAPI 文档到 docs/api/openapi.json
-scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，14 项断言
+scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，15 项断言
 tests/                 pytest 套件（自建一次性 schema）
 ```
 
@@ -92,7 +92,7 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 [PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
 [offline-selfcheck] PASS 21 checks
 OFFLINE_SELFCHECK_EXIT=0
-...................................                                      [100%]
+...............................................................          [100%]
 ```
 
 即 21 项自检全 PASS、退出码 0；两个离线测试文件共 63 条用例全绿、退出码 0。
@@ -341,7 +341,7 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://..."
 python -m pytest -q
 ```
 
-套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema、跑迁移、用例结束后 `DROP SCHEMA ... CASCADE`，
+套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema、跑迁移、用例结束后先 `DROP TABLE` 再 `DROP SCHEMA`（不带 CASCADE），
 不会碰默认 schema 的任何表。覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
 
 与 version / revision 语义直接相关的用例：
@@ -357,7 +357,7 @@ python -m pytest -q
 ## 端到端冒烟
 
 前置：一个可写的 PostgreSQL 16 实例、Python 依赖已装（`requirements-dev.txt`）。脚本自己完成
-`alembic upgrade head`（对一次性 schema）、起 uvicorn、起本地 webhook 接收器、跑完 14 项断言后清理 schema，
+`alembic upgrade head`（对一次性 schema）、起 uvicorn、起本地 webhook 接收器、跑完 15 项断言后清理 schema，
 所以不需要预先 `python -m uvicorn app.main:app`，也不占用任何固定端口。
 
 ```bash
