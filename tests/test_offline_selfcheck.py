@@ -67,7 +67,7 @@ def test_offline_payload_binds_tenant_identifier():
     """多租户隔离：org 是签名载荷的一部分（端点据此过滤）；不写 site_id。"""
     token, _ = _sign(1799)
     payload = _decode_body(token)
-    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp"}
+    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid", "nonce"}
     assert payload["org"] == str(ORG_ID) and "sid" not in payload
 
 

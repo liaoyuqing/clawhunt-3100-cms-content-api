@@ -18,11 +18,12 @@ app/
   api/public.py         公开读取：线上页面、预览页
   api/deps.py           会话与时钟依赖
   services/pages.py     页面、区块、媒体的写路径与乐观锁
-  services/workflow.py  状态机、版本快照、回滚
+  services/workflow.py  状态机、版本快照、回滚、已发布快照
+  services/preview_nonce.py 预览令牌 nonce 一次性消费（原子 INSERT）
   services/deliveries.py 发布后 webhook 投递与重试
   models.py             SQLAlchemy 模型
   schemas.py            Pydantic 请求/响应模型与区块校验
-  preview.py            预览令牌 HMAC 签发与校验
+  preview.py            预览令牌 HMAC 签发/校验、kid 轮换、TTL 与过期判定
   revalidate.py         webhook 客户端与签名
   security.py           员工身份与内容权限
 migrations/             Alembic 迁移
@@ -40,6 +41,8 @@ tests/                 pytest 套件（自建一次性 schema）
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799（严格小于 30 分钟）；实现为 `ttl >= 1800` 即拒绝，1800 秒本身也拒绝 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
+| `PREVIEW_SECRETS` | 否 | kid→secret 的 JSON 映射（如 `{"v1":"...","v2":"..."}`），用于轮换；未设置时回落到 `SITE_PREVIEW_SECRET`/`v1`，每个值仍须 ≥16 位且非占位值 |
+| `PREVIEW_ACTIVE_KID` | 否 | 当前签发使用的 kid，默认 `v1`；映射非空时必须在 `PREVIEW_SECRETS` 中 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
 | `SITE_STAFF_STUB` | 否 | 员工目录桩数据（JSON 数组），生产由 S2-IAM 替换 |
@@ -47,7 +50,7 @@ tests/                 pytest 套件（自建一次性 schema）
 `.env.example` 给出全部键名；仓库不提交 `.env`，也不保存任何真实凭据。
 
 **所有 secret 只从环境变量读取，代码里没有任何默认值。** 缺失、空白、少于 16 位或占位值
-（例如 `insecure-default-preview-secret`）都会在 `app/config.py::get_settings()` 的启动校验处
+（例如 `insecure-default-preview-secret`，包括 `PREVIEW_SECRETS` 映射里的每个值）都会在 `app/config.py::get_settings()` 的启动校验处
 直接抛 `RuntimeError`，进程拒绝启动；不存在“忘记设置环境变量就落到可预测默认密钥”的路径。
 
 ## 安装与启动
@@ -99,7 +102,7 @@ OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
 ```
 
-即 22 项自检全 PASS、退出码 0；三个离线测试文件共 85 条用例全绿、退出码 0。
+即 22 项自检全 PASS、退出码 0；三个离线测试文件共 88 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -127,13 +130,13 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 230 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 237 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：15 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
-   步骤名与响应摘要均为 ASCII（如 `[PASS] preview token reads draft (no version key)  keys=[...]`），便于在不同代码页的终端里对齐取证。
+   步骤名与响应摘要均为 ASCII（如 `[PASS] preview token reads published snapshot (no version key)  status=published`），便于在不同代码页的终端里对齐取证。
   冒烟同样自建 `cms_ci_<8hex>` schema，清理走同一守卫并只发一条 `DROP SCHEMA ... CASCADE`。
 
 ## 接口
@@ -155,7 +158,7 @@ OFFLINE_SELFCHECK_EXIT=0
 | POST | `/api/site-admin/pages/{page_id}/revalidate` | 重试重新生成 |
 | POST/GET | `/api/site-admin/media` | 登记与查询素材，维护引用计数 |
 | GET | `/api/site-pages/{site_id}/{slug}` | 线上页面（免登录） |
-| GET | `/api/site-preview/{page_id}?token=` | 预览页（只凭签名令牌，按令牌内 org_id 隔离） |
+| GET | `/api/site-preview/{page_id}?token=` | 预览页：只凭签名令牌，读已发布快照，按令牌内 org_id 与 nonce 隔离 |
 
 完整契约见 `docs/api/openapi.json`，可重新生成：
 
@@ -209,14 +212,16 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 ## 预览令牌
 
-格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 6 个字段：
-`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时的 lock_version）、`iat`、`exp`。
+格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 8 个字段：
+`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时的 lock_version）、`iat`、`exp`、`kid`（密钥 id）、`nonce`（一次性随机串）。
 `site_id` 不写入令牌，需要时由服务端从页面记录取（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
-读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、严格小于 1800 秒的有效期与 `page_id` scope；
+读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、严格小于 1800 秒的有效期、`page_id` scope 与 nonce 一次性消费；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
-因此外部评审/客户持令牌即可读那一页，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
-同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），不落库、不写日志。
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
+内容只取 `published_version` 指向的已发布快照；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
+同一 nonce 第二次到达在内容读取前返回 `401 PREVIEW_TOKEN_REPLAYED`。
+因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
+同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），nonce 只存一次性记录，令牌本身不落库、不写日志。
+签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_TOKEN_KID_UNKNOWN`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
 用 `Decimal(str(value))` 精确比较，实现是 `ttl >= 1800` 即拒绝——1800 秒本身（= 30 分钟整）也按拒绝处理，
 默认值取 1799 秒（严格小于 30 分钟的最大整秒值）；`1800`、`1800.5`、`1801` 全部落入拒绝分支。
 
@@ -228,7 +233,7 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
 
 - 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1799）；OpenAPI 里该字段声明了
   `minimum: 1`、`exclusiveMaximum: 1800`、`type: number`。
-- 业务理由：预览给未登录的评审/运营看未发布草稿，够一轮评审即可，所以默认 1799 秒并在到期即失效；
+- 业务理由：预览给外部评审/客户看**已发布线上版本**（不是未发布草稿），够一轮评审即可，所以默认 1799 秒并在到期即失效；
   下界 1 秒与小数秒用于短时演示和「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
 - 编码窗口同样严格小于 1800 秒：`iat` 向上取整、`exp = iat + floor(ttl)`，窗口 = floor(ttl) <= 1799；
   这样 `ttl=1799.99` 这类小数请求不会因取整被抬成 1800 秒窗口而遭自家校验端拒绝。
@@ -342,9 +347,12 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
 | 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat >= 1800s`：校验端拒绝任何有效期达到 30 分钟的令牌（1800 秒整也拒） |
 | 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 5 秒以上（时钟偏差容差外） |
+| 401 | `PREVIEW_TOKEN_REPLAYED` | 同一 nonce 第二次消费：一次性令牌已用过 |
+| 401 | `PREVIEW_TOKEN_KID_UNKNOWN` | 令牌 `kid` 不在 `PREVIEW_SECRETS`/默认映射中（密钥已退役或配置缺失） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
+| 404 | `PAGE_NOT_PUBLISHED` | 页面没有已发布版本（草稿/送审稿），预览与线上读取均不泄露 |
 | 404 | `REVISION_NOT_FOUND` | rollback 的目标 version 不是已发布版本（`detail.version` + `detail.published_versions`） |
 | 409 | `VERSION_CONFLICT` | 乐观锁冲突（`detail.conflict_type="version"`）：请求体 `version` 与当前版本不一致，附 `current_version`、`expected_version` |
 | 409 | `INVALID_STATE` | 状态机冲突（`detail.conflict_type="state"`）：版本一致但当前状态不允许该操作，如对 draft 直接 approve、重复重新生成，附 `current_status` |

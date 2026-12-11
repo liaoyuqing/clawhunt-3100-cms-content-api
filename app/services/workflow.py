@@ -209,6 +209,25 @@ def list_revisions(session: Session, staff: StaffPrincipal, page_id: uuid.UUID):
     return [revision_out(row, is_live=False) for row in rows]
 
 
+def published_content(session: Session, page: SitePage) -> dict:
+    """预览只读已发布快照：按 published_version + status=published 取 revision，
+
+    草稿工作区的 site_page_block 完全不参与查询，因此未发布改动不会出现在预览。
+    """
+    if page.published_version <= 0:
+        raise api_error(404, "PAGE_NOT_PUBLISHED", "该页面尚未发布")
+    row = session.execute(
+        select(SitePageRevision).where(
+            SitePageRevision.page_id == page.id,
+            SitePageRevision.version == page.published_version,
+            SitePageRevision.status == "published",
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise api_error(404, "PAGE_NOT_PUBLISHED", "该页面尚未发布")
+    return {"title": row.title, "summary": row.summary, "blocks": row.blocks}
+
+
 def live_content(session: Session, page: SitePage) -> dict:
     """线上内容 = site_page_revision 里 live_version 指向的那一行。
 

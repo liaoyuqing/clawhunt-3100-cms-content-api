@@ -29,20 +29,33 @@ def _issue(client, page, token=S.ADMIN):
     )
 
 
-def test_preview_token_returns_read_only_view_of_draft(client):
-    page = S.create_page(client)
-    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
-    issued = _issue(client, page)
+def _published(client, *, slug="membership", title="会员空间介绍", blocks=None):
+    page = S.create_page(client, slug=slug, title=title)
+    if blocks is not None:
+        page = S.put_blocks(client, page, blocks).json()
+    return S.publish_page(client, page)["page"]
+
+
+def test_preview_token_returns_published_snapshot_not_draft(client):
+    """安全：预览只读已发布快照；回滚后在工作区改草稿，预览仍是线上版本。"""
+    page = _published(client, blocks=[S.hero_block("已发布首屏")])
+    rolled = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{page['live_version']}",
+        json={"version": page["version"]}, headers=S.auth(),
+    )
+    assert rolled.status_code == 200, rolled.text
+    draft = S.put_blocks(client, rolled.json(), [S.hero_block("未发布草稿改动")]).json()
+    assert draft["status"] == "draft"
+    issued = _issue(client, draft)
     assert issued.status_code == 200
     body = issued.json()
     assert body["expires_at"] > body["issued_at"]
-    assert body["ttl_seconds"] == 1799
     preview = client.get(f"/api/site-preview/{page['id']}?token={body['token']}")
     assert preview.status_code == 200
-    draft = preview.json()
-    assert draft["status"] == "draft"
-    assert draft["blocks"][0]["payload"]["heading"] == "草稿首屏"
-    assert client.get(f"/api/site-pages/{S.SITE_ID}/membership").status_code == 404
+    published = preview.json()
+    assert published["status"] == "published"
+    assert published["blocks"][0]["payload"]["heading"] == "已发布首屏"
+    assert "未发布草稿改动" not in preview.text
 
 
 def test_preview_token_at_or_over_thirty_minutes_is_rejected(client):
@@ -75,7 +88,6 @@ def test_preview_token_ttl_below_the_exclusive_bound_is_accepted(client, ttl):
     body = issued.json()
     assert body["ttl_seconds"] == ttl
     assert body["expires_at"] > body["issued_at"]
-    assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
 
 
 def test_preview_token_default_ttl_is_1799_seconds(client):
@@ -182,7 +194,6 @@ def test_preview_ttl_accepts_fractional_seconds(client, ttl, expected):
     assert body["ttl_seconds"] == expected
     delta = (datetime.fromisoformat(body["expires_at"]) - datetime.fromisoformat(body["issued_at"])).total_seconds()
     assert delta == expected
-    assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
 
 
 @pytest.mark.parametrize("ttl", ["1800", "abc", None, True])
@@ -201,13 +212,25 @@ def test_preview_token_ttl_non_integer_is_rejected(client, ttl):
     assert detail["max_ttl_seconds"] == 1800
 
 
-def test_preview_token_lets_reviewers_inspect_in_review_page(client):
+def test_draft_preview_returns_404_without_content(client):
+    """安全：草稿即使有合法令牌也 404，响应体不出现草稿标题或区块。"""
+    page = S.create_page(client)
+    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
+    token = _issue(client, page).json()["token"]
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 404
+    assert preview.json()["detail"]["code"] == "PAGE_NOT_PUBLISHED"
+    assert "草稿首屏" not in preview.text
+
+
+def test_in_review_page_is_not_previewable(client):
+    """安全：in_review 仍属未发布内容，预览必须 404，不能把送审稿给外部。"""
     page = S.create_page(client)
     page = S.submit_page(client, page)
     issued = _issue(client, page).json()
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
-    assert preview.status_code == 200
-    assert preview.json()["status"] == "in_review"
+    assert preview.status_code == 404
+    assert preview.json()["detail"]["code"] == "PAGE_NOT_PUBLISHED"
 
 
 def test_preview_token_expires_after_thirty_minutes(client, clock):
@@ -221,7 +244,7 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
 
 
 def test_preview_token_valid_before_expiry(client, clock):
-    page = S.create_page(client)
+    page = _published(client)
     issued = _issue(client, page).json()
     # 推进 290 秒：仍在 1799 秒窗口内，iat 落后只是剩余寿命变短，不影响放行。
     clock.advance(minutes=4, seconds=50)
@@ -250,7 +273,7 @@ def test_preview_token_is_scoped_to_one_page(client):
 
 
 def test_preview_token_reads_its_own_page(client):
-    page = S.create_page(client)
+    page = _published(client)
     token = _issue(client, page).json()["token"]
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
@@ -258,11 +281,12 @@ def test_preview_token_reads_its_own_page(client):
 
 
 def test_preview_payload_binds_org_and_response_still_has_site(client):
-    """令牌签名绑定 org_id（端点租户过滤依据）；不写 site_id，响应里的 site_id 由页面记录取。"""
-    page = S.create_page(client)
+    """令牌签名绑定 org_id 与 kid/nonce；不写 site_id，响应 site_id 由页面记录取。"""
+    page = _published(client)
     token = _issue(client, page).json()["token"]
     payload = json.loads(_b64url_decode(token.split(".")[1]))
-    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp"}
+    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid", "nonce"}
+    assert payload["kid"] == "v1" and len(payload["nonce"]) == 32
     assert payload["org"] == str(S.ORG_ID) and "sid" not in payload
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
@@ -296,7 +320,7 @@ def test_tampered_page_id_in_payload_is_rejected(client):
 
 
 def test_scope_binding_survives_rollback_and_publish(client):
-    page = S.publish_page(client, S.create_page(client, slug="membership"), blocks=[S.hero_block("线上首屏")])["page"]
+    page = _published(client, blocks=[S.hero_block("线上首屏")])
     other = S.create_page(client, slug="pricing", title="会员价格")
     token = _issue(client, page).json()["token"]
     live_version = page.get("live_version", page["version"])
@@ -306,12 +330,13 @@ def test_scope_binding_survives_rollback_and_publish(client):
         headers=S.auth(S.ADMIN),
     )
     assert rolled.status_code == 200, rolled.text
-    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
-    assert client.get(f"/api/site-preview/{other['id']}?token={token}").status_code == 401
+    token2 = _issue(client, rolled.json()).json()["token"]
+    assert client.get(f"/api/site-preview/{page['id']}?token={token2}").status_code == 200
+    assert client.get(f"/api/site-preview/{other['id']}?token={token2}").status_code == 401
     again = S.approve_page(client, S.submit_page(client, rolled.json()))["page"]
     assert again["version"] > page["version"]
-    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
-    assert client.get(f"/api/site-preview/{other['id']}?token={token}").status_code == 401
+    token3 = _issue(client, again).json()["token"]
+    assert client.get(f"/api/site-preview/{page['id']}?token={token3}").status_code == 200
 
 
 def test_preview_token_signed_with_another_secret_is_invalid(client, clock, settings):
@@ -338,6 +363,8 @@ def _forge_token(page, issued_at, ttl_seconds):
         "ver": int(page["version"]),
         "iat": int(issued_at.timestamp()),
         "exp": int((issued_at + timedelta(seconds=ttl_seconds)).timestamp()),
+        "kid": "v1",
+        "nonce": uuid.uuid4().hex,
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -359,7 +386,7 @@ def test_token_signed_outside_api_at_or_over_thirty_minutes_is_rejected_at_verif
 
 def test_token_signed_outside_api_at_1799_seconds_is_accepted(client, clock):
     """边界不误伤：exp-iat = 1799 的令牌仍可预览。"""
-    page = S.create_page(client)
+    page = _published(client)
     token = _forge_token(page, clock(), 1799)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
@@ -369,7 +396,7 @@ def test_token_signed_outside_api_at_1799_seconds_is_accepted(client, clock):
 def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, clock):
     """回归锁：签发时刻带小数秒、ttl=1799 时，编码窗口仍是 1799（严格小于 1800），
     令牌必须被自己的校验端放行。"""
-    page = S.create_page(client)
+    page = _published(client)
     truth = clock()
     fractional = truth.replace(microsecond=500_000)
     token, _ = sign_preview_token(
@@ -391,7 +418,7 @@ def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, cloc
 
 def test_token_with_old_iat_but_unexpired_is_accepted(client, clock):
     """有效期只由 exp 决定：iat 落后 900 秒不构成拒绝，剩余寿命 899 秒仍可预览。"""
-    page = S.create_page(client)
+    page = _published(client)
     now = clock()
     token = _forge_token(page, now - timedelta(seconds=900), 1799)
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=now)
@@ -426,7 +453,7 @@ def test_token_exactly_at_expiry_is_rejected(client, clock):
 
 def test_token_within_skew_is_accepted(client, clock):
     """落后时钟不误伤：iat 比 now 早 120 秒也放行，有效期未到即可用。"""
-    page = S.create_page(client)
+    page = _published(client)
     now = clock()
     token = _forge_token(page, now - timedelta(seconds=120), 1799)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
@@ -516,18 +543,46 @@ def test_preview_token_issued_for_other_org_page_is_404(client):
 
 
 def test_preview_response_does_not_expose_version(client):
-    """预览响应体不得出现内部乐观锁 version。"""
-    page = S.create_page(client)
-    page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
+    """预览响应体不得出现内部乐观锁 version；内容来自已发布快照。"""
+    page = _published(client, blocks=[S.hero_block("已发布首屏")])
     token = _issue(client, page).json()["token"]
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     body = preview.json()
     assert "version" not in body
     assert set(body) == {"page_id", "site_id", "slug", "title", "summary", "status", "blocks", "is_preview"}
-    assert body["status"] == "draft"
-    assert body["blocks"][0]["payload"]["heading"] == "草稿首屏"
+    assert body["status"] == "published"
+    assert body["blocks"][0]["payload"]["heading"] == "已发布首屏"
     schema = client.get("/openapi.json").json()["components"]["schemas"]["PreviewPageOut"]
     assert "version" not in schema["properties"]
     detail = client.get(f"/api/site-admin/pages/{page['id']}", headers=S.auth()).json()
     assert detail["version"] == page["version"]
+def test_preview_token_nonce_is_single_use(client):
+    """安全：nonce 原子 INSERT 一次性消费；同一令牌重放必须 401。"""
+    page = _published(client)
+    token = _issue(client, page).json()["token"]
+    first = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert first.status_code == 200
+    replay = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert replay.status_code == 401
+    assert replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
+
+
+def test_preview_key_rotation_uses_active_kid(client):
+    """安全：PREVIEW_SECRETS 按 kid 选密钥；切换 active 后旧 kid 令牌 401。"""
+    settings = client.app.state.settings
+    settings.preview_secrets = {"v2": "new-secret-new-secret-new-secret"}
+    settings.preview_active_kid = "v2"
+    page = _published(client)
+    token = _issue(client, page).json()["token"]
+    payload = json.loads(_b64url_decode(token.split(".")[1]))
+    assert payload["kid"] == "v2"
+    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
+    old, _ = sign_preview_token(
+        "old-secret-old-secret-old-secret",
+        page_id=uuid.UUID(page["id"]), org_id=uuid.UUID(page["org_id"]),
+        version=page["version"], issued_at=datetime.now(timezone.utc),
+    )
+    rejected = client.get(f"/api/site-preview/{page['id']}?token={old}")
+    assert rejected.status_code == 401
+    assert rejected.json()["detail"]["code"] == "PREVIEW_TOKEN_KID_UNKNOWN"

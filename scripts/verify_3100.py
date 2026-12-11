@@ -1,34 +1,36 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, sys
-
-S, P = "verify-3100-secret", {"id": "p1", "org": "o1", "deleted": False}
-
-def b64(x): return base64.urlsafe_b64encode(x).decode("ascii").rstrip("=")
-
-def sign(org, ttl=1799, now=1000):
-    if ttl >= 1800: raise ValueError("TTL_TOO_LONG")
-    c = {"pid": P["id"], "org": org, "iat": now, "exp": now + ttl}
-    p = b64(json.dumps(c, separators=(",", ":"), sort_keys=True).encode())
-    return f"v1.{p}.{b64(hmac.new(S.encode(), f'v1.{p}'.encode(), hashlib.sha256).digest())}", now
-
-def claim(tok, now, page):
-    h, p, s = tok.split(".")
-    want = b64(hmac.new(S.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
-    if not hmac.compare_digest(want, s): return None
-    c = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
-    return c if c["pid"] == page and now < c["exp"] else None
-
-def tenant(c): return P if c and c["org"] == P["org"] and not P["deleted"] else None
-
-def main():
-    tok, now = sign(P["org"]); other = sign("o2")[0]
-    assert claim(tok, now, P["id"]) and not claim(tok[:-1] + "A", now, P["id"])
-    assert claim(sign(P["org"], 1799)[0], now, P["id"])
-    try: sign(P["org"], 1800); raise AssertionError("ttl 1800")
-    except ValueError as e: assert str(e) == "TTL_TOO_LONG"
-    T = {"submit": {"draft"}, "approve": {"in_review"}}
-    assert "draft" in T["submit"] and "draft" not in T["approve"]
-    assert tenant(claim(tok, now, P["id"])) and tenant(claim(other, now, P["id"])) is None
-
-try: main(); print("PASS hmac ttl state tenant")
-except Exception as e: print(f"FAIL {e}"); sys.exit(1)
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.preview import PreviewTokenError, sign_preview_token, verify_preview_token
+S="verify-3100-secret-0001";P=uuid.UUID(int=1);O=uuid.UUID(int=2);X=uuid.UUID(int=3)
+N=datetime(2026,1,1,tzinfo=timezone.utc)
+def chk(n,f):
+    try: f()
+    except (AssertionError,PreviewTokenError) as e:
+        print(f"[FAIL] {n}: {e}");raise SystemExit(1)
+    print(f"[PASS] {n}")
+def hmac():
+    t,_=sign_preview_token(S,page_id=P,org_id=O,version=3,issued_at=N,ttl_seconds=1799)
+    assert verify_preview_token(S,t,now=N,page_id=P).org_id==O
+def ttl():
+    try: sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N,ttl_seconds=1800)
+    except PreviewTokenError as e: assert e.code=="PREVIEW_TTL_TOO_LONG"
+    else: raise AssertionError("1800 未拒绝")
+def state():
+    t,_=sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N)
+    try: verify_preview_token(S,t,now=N+timedelta(seconds=1800))
+    except PreviewTokenError as e: assert e.code=="PREVIEW_TOKEN_EXPIRED"
+    else: raise AssertionError("过期未拒绝")
+def tenant():
+    t,_=sign_preview_token(S,page_id=P,org_id=X,version=2,issued_at=N)
+    assert verify_preview_token(S,t,now=N).org_id==X
+    t2,_=sign_preview_token("rotate-secret-v2-0001",page_id=P,org_id=O,version=1,issued_at=N,kid="v2")
+    assert verify_preview_token("",t2,now=N,secrets={"v1":S,"v2":"rotate-secret-v2-0001"}).kid=="v2"
+    try: verify_preview_token("",t2,now=N,secrets={"v1":S})
+    except PreviewTokenError as e: assert e.code=="PREVIEW_TOKEN_KID_UNKNOWN"
+    else: raise AssertionError("退役 kid 未拒绝")
+for n,f in (("hmac",hmac),("ttl",ttl),("state",state),("tenant",tenant)): chk(n,f)
+print("PASS hmac ttl state tenant")

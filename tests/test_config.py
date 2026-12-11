@@ -58,3 +58,26 @@ def test_placeholder_values_are_never_accepted() -> None:
     for item in PLACEHOLDER_SECRETS:
         with pytest.raises(RuntimeError, match="占位值"):
             require_secret("SITE_REVALIDATE_SECRET", item)
+def test_preview_secret_rotation_map_is_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", '{"v1": "rotate-secret-v1-0001", "v2": "rotate-secret-v2-0001"}')
+    monkeypatch.setenv("PREVIEW_ACTIVE_KID", "v2")
+    settings = get_settings()
+    assert settings.preview_active_kid == "v2"
+    assert settings.active_preview_secret == "rotate-secret-v2-0001"
+    assert settings.preview_secret_map["v1"] == "rotate-secret-v1-0001"
+
+
+def test_preview_active_kid_must_exist_in_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", '{"v1": "rotate-secret-v1-0001"}')
+    monkeypatch.setenv("PREVIEW_ACTIVE_KID", "v9")
+    with pytest.raises(RuntimeError, match="PREVIEW_ACTIVE_KID"):
+        get_settings()
+
+
+def test_preview_secrets_placeholder_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", '{"v2": "insecure-default-preview-secret"}')
+    with pytest.raises(RuntimeError, match="PREVIEW_SECRETS"):
+        get_settings()

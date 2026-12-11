@@ -316,12 +316,13 @@ def main() -> int:
         preview = client.get(f"/api/site-preview/{page_id}?token={token_body['token']}")
         preview_body = preview.json() if preview.status_code == 200 else {}
         check(
-            "preview token reads draft (no version key)",
+            "preview token reads published snapshot (no version key)",
             token_response.status_code == 200
             and preview.status_code == 200
             and preview_body.get("is_preview") is True
+            and preview_body.get("status") == "published"
             and "version" not in preview_body,
-            f"ttl={token_body['ttl_seconds']}s HTTP {preview.status_code} keys={sorted(preview_body)}",
+            f"ttl={token_body['ttl_seconds']}s HTTP {preview.status_code} status={preview_body.get('status')} keys={sorted(preview_body)}",
         )
 
         rolled = client.post(

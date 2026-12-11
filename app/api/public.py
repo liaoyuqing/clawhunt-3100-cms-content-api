@@ -16,6 +16,7 @@ from ..preview import PreviewTokenError, verify_preview_token
 from ..schemas import LivePageOut, PreviewPageOut, SnapshotBlockOut
 from ..services import pages as page_service
 from ..services import workflow
+from ..services.preview_nonce import consume_preview_nonce
 from .deps import get_clock, get_session
 
 router = APIRouter(tags=["public"])
@@ -56,10 +57,13 @@ def read_preview_page(
     session: Session = Depends(get_session),
     clock: Callable[[], datetime] = Depends(get_clock),
 ) -> PreviewPageOut:
-    """纯令牌鉴权：HMAC + 过期 + page scope，无员工会话；org_id 取自签名载荷。"""
+    """纯令牌鉴权 + 一次性 nonce；只读 published_version 指向的已发布快照，草稿不出现。"""
     settings = request.app.state.settings
     try:
-        claims = verify_preview_token(settings.site_preview_secret, token, now=clock(), page_id=page_id)
+        claims = verify_preview_token(
+            settings.active_preview_secret, token, now=clock(), page_id=page_id,
+            secrets=settings.preview_secret_map,
+        )
     except PreviewTokenError as exc:
         raise api_error(exc.status_code, exc.code, exc.message) from exc
     page = session.execute(
@@ -71,13 +75,15 @@ def read_preview_page(
     ).scalar_one_or_none()
     if page is None:
         raise api_error(404, "PAGE_NOT_FOUND", "页面不存在")
-    blocks = page_service.load_blocks(session, page.id)
+    if not consume_preview_nonce(session, claims.nonce, clock()):
+        raise api_error(401, "PREVIEW_TOKEN_REPLAYED", "预览令牌已被使用（nonce 一次性）")
+    snapshot = workflow.published_content(session, page)
     return PreviewPageOut(
         page_id=page.id,
         site_id=page.site_id,
         slug=page.slug,
-        title=page.title,
-        summary=page.summary,
-        status=page.status,
-        blocks=[SnapshotBlockOut(block_type=row.block_type, position=row.position, payload=row.payload) for row in blocks],
+        title=snapshot["title"],
+        summary=snapshot["summary"],
+        status="published",
+        blocks=[SnapshotBlockOut(**item) for item in snapshot["blocks"]],
     )

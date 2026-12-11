@@ -214,12 +214,13 @@ def issue_preview_token(
     ttl_seconds = _preview_ttl(raw_ttl)
     now = clock()
     token, expires_at = sign_preview_token(
-        settings.site_preview_secret,
+        settings.active_preview_secret,
         page_id=page.id,
         org_id=page.org_id,
         version=page.lock_version,
         issued_at=now,
         ttl_seconds=float(ttl_seconds),
+        kid=settings.preview_active_kid,
     )
     return PreviewTokenOut(
         page_id=page.id,

@@ -2417,7 +2417,7 @@
     },
     "/api/site-preview/{page_id}": {
       "get": {
-        "description": "纯令牌鉴权：HMAC + 过期 + page scope，无员工会话；org_id 取自签名载荷。",
+        "description": "纯令牌鉴权 + 一次性 nonce；只读 published_version 指向的已发布快照，草稿不出现。",
         "operationId": "read_preview_page_api_site_preview__page_id__get",
         "parameters": [
           {

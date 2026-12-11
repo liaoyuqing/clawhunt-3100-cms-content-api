@@ -117,6 +117,15 @@ class SiteMedia(BusinessMixin, Base):
     usage_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class PreviewNonce(Base):
+    """预览令牌一次性 nonce：主键冲突即重放（多 worker 共享数据库，原子 INSERT 只成功一次）。"""
+
+    __tablename__ = "preview_nonce"
+
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class SiteRevalidateDelivery(BusinessMixin, Base):
     __tablename__ = "site_revalidate_delivery"
 

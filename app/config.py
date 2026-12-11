@@ -6,7 +6,7 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from pydantic import Field, ValidationError, ValidationInfo, field_validator
+from pydantic import Field, ValidationError, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 出站 webhook 只允许指向公网主机：禁止回环、链路本地（含云元数据 169.254.169.254）、私有网段与保留网段。
@@ -95,6 +95,8 @@ class Settings(BaseSettings):
     site_preview_secret: str = Field(description="预览令牌 HMAC 密钥；无默认值，缺失/空白/过短/占位值即启动失败")
     site_revalidate_url: str = Field(description="官网前端按路径重新生成接口的完整地址（必须为 https 公网域名）")
     site_revalidate_secret: str = Field(description="revalidate 请求体 HMAC 密钥；无默认值，缺失/空白/过短/占位值即启动失败")
+    preview_secrets: dict[str, str] = Field(default_factory=dict, description="kid→secret 轮换映射（PREVIEW_SECRETS JSON）；为空时回落到 SITE_PREVIEW_SECRET/kid=v1")
+    preview_active_kid: str = Field(default="v1", description="当前签发使用的 kid，必须存在于 preview_secrets（为空映射时固定 v1）")
     preview_ttl_seconds: int = Field(default=1799, ge=60, le=1799, description="默认 1799 秒：严格小于 30 分钟，1800 秒本身按拒绝处理")
     revalidate_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     db_schema: str | None = Field(default=None, description="把会话 search_path 指到一次性 schema，测试用")
@@ -113,6 +115,32 @@ class Settings(BaseSettings):
         """启动期校验：空白、过短、占位值都直接 RuntimeError；两个密钥都没有默认值。"""
         return require_secret(SECRET_ENV_NAMES[info.field_name], value)
 
+    @field_validator("preview_secrets")
+    @classmethod
+    def _validate_preview_secrets(cls, value: dict[str, str]) -> dict[str, str]:
+        """轮换映射里的每个 secret 也必须来自环境变量且不可预测；空映射回落到主密钥。"""
+        return {str(kid): require_secret(f"PREVIEW_SECRETS[{kid}]", secret) for kid, secret in value.items()}
+
+    @model_validator(mode="after")
+    def _validate_active_kid(self) -> "Settings":
+        """签发 kid 必须能取到密钥：映射非空时 active_kid 必须在映射里。"""
+        if self.preview_secrets and self.preview_active_kid not in self.preview_secrets:
+            raise ValueError(f"PREVIEW_ACTIVE_KID={self.preview_active_kid} 不在 PREVIEW_SECRETS 映射中")
+        return self
+
+    @property
+    def preview_secret_map(self) -> dict[str, str]:
+        """验证端按 token 里的 kid 选密钥；未配置轮换时只有 kid=v1。"""
+        return self.preview_secrets or {"v1": self.site_preview_secret}
+
+    @property
+    def active_preview_secret(self) -> str:
+        """当前签发密钥；映射缺失 active_kid 时启动校验已拦下，这里只做防御性报错。"""
+        mapping = self.preview_secret_map
+        if self.preview_active_kid not in mapping:
+            raise RuntimeError(f"PREVIEW_ACTIVE_KID={self.preview_active_kid} 没有对应 secret")
+        return mapping[self.preview_active_kid]
+
 
 def get_settings() -> Settings:
     """进程启动唯一入口：任一必填项缺失都转成 RuntimeError，不静默回落到默认值。"""
@@ -122,14 +150,18 @@ def get_settings() -> Settings:
         missing = sorted({
             REQUIRED_ENV_NAMES.get(str(item["loc"][0]), str(item["loc"][0]))
             for item in exc.errors()
-            if item["type"] == "missing"
+            if item["type"] == "missing" and item.get("loc")
         })
         if missing:
             raise RuntimeError(
                 "配置不完整，拒绝启动：缺少环境变量 " + ", ".join(missing)
             ) from exc
+        def _env_name(item: dict) -> str:
+            loc = item.get("loc") or ()
+            key = str(loc[0]) if loc else "配置"
+            return REQUIRED_ENV_NAMES.get(key, key)
+
         detail = "；".join(
-            f"环境变量 {REQUIRED_ENV_NAMES.get(str(item['loc'][0]), str(item['loc'][0]))}：{item['msg']}"
-            for item in exc.errors()
+            f"环境变量 {_env_name(item)}：{item['msg']}" for item in exc.errors()
         )
         raise RuntimeError(f"配置不合法，拒绝启动：{detail}") from exc
