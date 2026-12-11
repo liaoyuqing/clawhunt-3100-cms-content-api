@@ -245,8 +245,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
 - **启动期**：`SITE_REVALIDATE_URL` 经 `app/config.py::check_revalidate_url` 校验，不合规直接 `ValidationError` 启动失败，
   错误码带在消息里：`REVALIDATE_URL_NOT_HTTPS` / `REVALIDATE_URL_USERINFO` / `REVALIDATE_URL_IP_LITERAL` /
   `REVALIDATE_URL_QUERY` / `REVALIDATE_URL_FORBIDDEN_HOST`。约束是 https、必须带主机、无 `user:pass@`、
-  不得是 IP 字面量（回环 / 私有 / 链路本地 169.254.169.254 / `::1` / `fc00::` / `fe80::` 全在这一档）、
-  不得是 `localhost` 一类保留名、不得带 query 或 fragment。
+  不得是 IP 字面量（回环、私有网段、链路本地与云元数据地址都在这一档，IPv6 的 `::1`、唯一本地与链路本地前缀同理）、
+  不得是回环主机名一类保留名、不得带 query 或 fragment。
 - **发送期**：`RevalidateClient.send` 先复检 `self._url`，运行期被改成被禁值则直接返回
   `ok=False, error="revalidate target rejected: <错误码>"`，一个字节都不出网。
 - **不跟随重定向**：`httpx.Client(follow_redirects=False)`，响应是 3xx 时记
