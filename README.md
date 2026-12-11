@@ -90,7 +90,7 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 [PASS] preview token sign -> verify roundtrip (exp-iat=1800)
 ...
 [PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
-[offline-selfcheck] PASS 16 checks
+[offline-selfcheck] PASS 18 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...................................                                      [100%]
 ```
