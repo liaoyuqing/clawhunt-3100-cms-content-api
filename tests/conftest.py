@@ -14,6 +14,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,7 +25,7 @@ from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.security import StubStaffDirectory  # noqa: E402
 
-# 迁移建的五张业务表 + alembic 自己的版本表；漏掉任何一张，DROP SCHEMA 就会因依赖而失败。
+# 迁移建的五张业务表 + alembic 自己的版本表；清理走 DROP SCHEMA ... CASCADE，不再逐表 DROP。
 TABLES = (
     "site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media, alembic_version"
 )
@@ -35,7 +36,8 @@ def database():
     url = os.environ.get("TEST_DATABASE_URL", "").strip()
     if not url:
         raise RuntimeError("TEST_DATABASE_URL 未设置：本套件必须连 PostgreSQL 16 实例运行")
-    schema = "cms_test_" + uuid.uuid4().hex[:10]
+    # 每次运行随机后缀；scripts/schema_guard.py 只允许删除 ^cms_ci_[0-9a-f]{8}$ 的 schema。
+    schema = "cms_ci_" + uuid.uuid4().hex[:8]
     admin = create_engine(url, isolation_level="AUTOCOMMIT")
     with admin.connect() as conn:
         conn.execute(text(f'CREATE SCHEMA "{schema}"'))
@@ -47,10 +49,10 @@ def database():
     engine = create_engine(url, connect_args={"options": f"-csearch_path={schema},public"})
     yield {"url": url, "schema": schema, "engine": engine}
     engine.dispose()
-    # 先 DROP TABLE 清掉本 schema 的全部表，再 DROP SCHEMA（不级联），确认 schema 是空的。
+    # 单条 DROP SCHEMA ... CASCADE；守卫先断言 schema 白名单、库名与 current_schema，
+    # 任何一项不符都在执行 DROP 之前抛错并打印拒绝原因（绝不在 prod DSN 上清理）。
     with admin.connect() as conn:
-        conn.execute(text(f'DROP TABLE IF EXISTS {schema}.{TABLES.replace(", ", f", {schema}.")}'))
-        conn.execute(text(f'DROP SCHEMA "{schema}"'))
+        S.drop_guarded_schema(conn, schema, make_url(url).database or "")
     admin.dispose()
 
 

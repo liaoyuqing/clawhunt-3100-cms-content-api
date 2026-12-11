@@ -11,6 +11,7 @@ import pytest
 
 from app import policy
 from app.policy import PolicyError
+from scripts.schema_guard import UnsafeSchemaError, drop_guarded_schema
 
 ORG = uuid.uuid4()
 OTHER_ORG = uuid.uuid4()
@@ -195,3 +196,57 @@ def test_conflict_type_is_not_shared_between_the_two_codes():
         policy.check_transition("approve", "draft")
     assert version_exc.value.as_detail()["conflict_type"] == policy.CONFLICT_VERSION
     assert state_exc.value.as_detail()["conflict_type"] == policy.CONFLICT_STATE
+
+# ---------- 一次性 schema 清理守卫 ----------
+
+
+class _Row:
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one(self):
+        return self._value
+
+
+class _RecordingConn:
+    """只记录 SQL，不连库；执行 DROP 视为守卫失败。"""
+
+    def __init__(self, database="cms_dev", current_schema="cms_ci_0123abcd", forbid_drop=True):
+        self.sql: list[str] = []
+        self._database = database
+        self._current = current_schema
+        self._forbid_drop = forbid_drop
+
+    def execute(self, statement):
+        sql = str(statement)
+        if self._forbid_drop and sql.strip().upper().startswith("DROP"):
+            raise AssertionError("守卫未通过时不得执行 DROP")
+        self.sql.append(sql)
+        if "current_database" in sql:
+            return _Row(self._database)
+        if "current_schema" in sql:
+            return _Row(self._current)
+        return _Row(None)
+
+
+@pytest.mark.parametrize("bad_schema", ["public", "prod", "cms_ci_short", "cms_test_0123abcd"])
+def test_cleanup_guard_refuses_non_disposable_schema(bad_schema):
+    conn = _RecordingConn()
+    with pytest.raises(UnsafeSchemaError, match="拒绝清理"):
+        drop_guarded_schema(conn, bad_schema, "cms_dev")
+    assert conn.sql == [], "白名单拒绝必须发生在任何 SQL 之前"
+
+
+def test_cleanup_guard_refuses_database_mismatch():
+    conn = _RecordingConn(database="prod_main")
+    with pytest.raises(UnsafeSchemaError, match="current_database"):
+        drop_guarded_schema(conn, "cms_ci_0123abcd", "cms_dev")
+    assert not any(sql.strip().upper().startswith("DROP") for sql in conn.sql)
+
+
+def test_cleanup_guard_issues_one_cascade_drop_after_checks():
+    conn = _RecordingConn(forbid_drop=False)
+    drop_guarded_schema(conn, "cms_ci_0123abcd", "cms_dev")
+    drops = [sql for sql in conn.sql if sql.strip().upper().startswith("DROP")]
+    assert len(drops) == 1
+    assert "CASCADE" in drops[0].upper()

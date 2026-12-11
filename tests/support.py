@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from scripts.schema_guard import drop_guarded_schema  # noqa: F401  (re-export 给 conftest 使用)
+
 ORG_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 SITE_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
 OTHER_ORG_ID = uuid.UUID("33333333-3333-4333-8333-333333333333")

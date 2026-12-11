@@ -123,12 +123,14 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：全绿（进度行 `[100%]`，当前 199 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
-   **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
+  预期：全绿（进度行 `[100%]`，当前 205 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
+  `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
+  public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：15 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
    步骤名与响应摘要均为 ASCII（如 `[PASS] preview token reads draft (no version key)  keys=[...]`），便于在不同代码页的终端里对齐取证。
-   冒烟同样自建一次性 schema 并先 `DROP TABLE` 再 `DROP SCHEMA`（不带级联）。
+  冒烟同样自建 `cms_ci_<8hex>` schema，清理走同一守卫并只发一条 `DROP SCHEMA ... CASCADE`。
 
 ## 接口
 
@@ -349,8 +351,10 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://..."
 python -m pytest -q
 ```
 
-套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema、跑迁移、用例结束后先 `DROP TABLE` 再 `DROP SCHEMA`（不带 CASCADE），
-不会碰默认 schema 的任何表。覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
+套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema（`cms_ci_<8hex>`）、跑迁移、用例结束后经守卫执行单条
+`DROP SCHEMA ... CASCADE`，不会碰默认 schema 的任何表。**绝不在生产 DSN 上跑**：必须显式设置 `TEST_DATABASE_URL`，
+且清理目标必须匹配 `^cms_ci_[0-9a-f]{8}$`，否则 `tests/test_policy_offline.py::test_cleanup_guard_*` 与运行时守卫都会拒绝。
+覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
 
 与 version / revision 语义直接相关的用例：
 
