@@ -57,6 +57,7 @@ def parse_ttl_seconds(raw: object) -> Decimal:
 @dataclass(frozen=True)
 class PreviewClaims:
     page_id: uuid.UUID
+    org_id: uuid.UUID
     version: int
     issued_at: datetime
     expires_at: datetime
@@ -78,20 +79,23 @@ def sign_preview_token(
   secret: str,
   *,
   page_id: uuid.UUID,
+  org_id: uuid.UUID,
   version: int,
   issued_at: datetime,
   ttl_seconds: object = DEFAULT_TTL_SECONDS,
 ) -> tuple[str, datetime]:
   """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。
 
-  载荷只含 v/pid/ver/iat/exp：不带 org_id/site_id，避免把租户与站点标识暴露给持 token 的浏览器；
-  需要 site_id 时由服务端从页面记录取（app/api/public.py:72）。
+  载荷含 v/pid/org/ver/iat/exp：org 是页面归属组织，签名保护、不可篡改；端点据此在 SQL 里
+  做租户过滤，因此令牌持有者（外部评审/客户）无需员工会话，也读不到其它组织的页面。
+  不写 site_id：需要时由服务端从页面记录取（app/api/public.py:read_preview_page）。
   """
   ttl = parse_ttl_seconds(ttl_seconds)
   expires_at = issued_at + timedelta(seconds=float(ttl))
   payload = {
     "v": 1,
     "pid": str(page_id),
+    "org": str(org_id),
     "ver": int(version),
     # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1799，严格小于 1800 秒独占边界。
     # 若 exp 也向上取整，fractional ttl（如 1799.99）会被抬成 1800 秒窗口而遭自家校验端拒绝，
@@ -107,11 +111,7 @@ def sign_preview_token(
 def verify_preview_token(
   secret: str, token: str, *, now: datetime, page_id: uuid.UUID | None = None
 ) -> PreviewClaims:
-  """校验签名、有效期与页面 scope；任何不合法都抛 PreviewTokenError。
-
-  有效期只看 exp = iat + ttl：iat 落后只意味着剩余寿命变短，不构成拒绝理由。
-  page_id 非空时执行第 5 道判定：令牌只对签发时绑定的页面有效，跨页一律 401。
-  """
+  """校验 HMAC 签名、TTL<1800、绝对过期与 page scope；任一不合法抛 PreviewTokenError。"""
   if now.tzinfo is None:
     now = now.replace(tzinfo=timezone.utc)
   parts = token.split(".") if token else []
@@ -128,16 +128,14 @@ def verify_preview_token(
     payload = json.loads(_b64url_decode(parts[1]))
     claims = PreviewClaims(
       page_id=uuid.UUID(payload["pid"]),
+      org_id=uuid.UUID(payload["org"]),
       version=int(payload["ver"]),
       issued_at=datetime.fromtimestamp(int(payload["iat"]), tz=timezone.utc),
       expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc),
     )
   except (ValueError, KeyError, TypeError) as exc:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌内容不完整") from exc
-  # 校验端四道时间判定 + 一道 scope，顺序固定（判据互不重叠，改顺序不改变结果，但保持可读与可回归）：
-  # 1) exp 必须晚于 iat，2) 签发时长必须严格小于 30 分钟（>= 1800 秒即拒），3) 签发时刻不得超前容差，
-  # 4) 绝对过期。第 2、3 道不依赖签发接口，任何构建签出的令牌都过同一套闸门。
-  # 不设「iat 落后即拒」：有效与否只由 exp 决定，时钟落后只让令牌寿命变短。
+  # 四道时间判定 + 一道 scope：exp>iat、签发窗口 <1800 秒、iat 不超前容差、绝对过期、page 绑定。
   if claims.expires_at <= claims.issued_at:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌有效期不合法（exp 必须晚于 iat）")
   if claims.expires_at - claims.issued_at >= timedelta(seconds=MAX_TTL_SECONDS):

@@ -2417,6 +2417,7 @@
     },
     "/api/site-preview/{page_id}": {
       "get": {
+        "description": "纯令牌鉴权：HMAC + 过期 + page scope，无员工会话；org_id 取自签名载荷。",
         "operationId": "read_preview_page_api_site_preview__page_id__get",
         "parameters": [
           {
@@ -2437,22 +2438,6 @@
               "minLength": 1,
               "title": "Token",
               "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-Staff-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Staff-Token"
             }
           }
         ],

@@ -216,6 +216,7 @@ def issue_preview_token(
     token, expires_at = sign_preview_token(
         settings.site_preview_secret,
         page_id=page.id,
+        org_id=page.org_id,
         version=page.lock_version,
         issued_at=now,
         ttl_seconds=float(ttl_seconds),

@@ -313,7 +313,7 @@ def main() -> int:
             headers=auth(ADMIN),
         )
         token_body = token_response.json()
-        preview = client.get(f"/api/site-preview/{page_id}?token={token_body['token']}", headers=auth(ADMIN))
+        preview = client.get(f"/api/site-preview/{page_id}?token={token_body['token']}")
         preview_body = preview.json() if preview.status_code == 200 else {}
         check(
             "preview token reads draft (no version key)",

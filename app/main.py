@@ -17,6 +17,12 @@ from .security import StaffDirectory, StubStaffDirectory
 DESCRIPTION = """官网内容管理后台接口：草稿、审核、发布、版本归档与回滚、预览令牌、发布后按路径重新生成。"""
 
 
+def include_routers(app: FastAPI) -> None:
+    """挂载两条路由：admin 走员工凭据 + 权限，public 的预览端点只凭签名令牌。"""
+    app.include_router(site_admin.router)
+    app.include_router(public.router)
+
+
 def _validation_items(exc: RequestValidationError) -> list[dict]:
     items: list[dict] = []
     for error in exc.errors():
@@ -52,8 +58,7 @@ def create_app(
         timeout=settings.revalidate_timeout_seconds,
         transport=revalidate_transport,
     )
-    app.include_router(site_admin.router)
-    app.include_router(public.router)
+    include_routers(app)
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
