@@ -39,7 +39,7 @@ tests/                 pytest 套件（自建一次性 schema；test_acceptance.
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799（严格小于 30 分钟）；实现为 `ttl >= 1800` 即拒绝，1800 秒本身也拒绝 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799 秒；实现为 `ttl > 1800` 才拒绝，1800 秒（30 分钟整）允许 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
 | `PREVIEW_SECRETS` | 否 | kid→secret 的 JSON 映射（如 `{"v1":"...","v2":"..."}`），用于轮换；未设置时回落到 `SITE_PREVIEW_SECRET`/`v1`，每个值仍须 ≥16 位且非占位值 |
 | `PREVIEW_ACTIVE_KID` | 否 | 当前签发使用的 kid，默认 `v1`；映射非空时必须在 `PREVIEW_SECRETS` 中 |
@@ -96,7 +96,7 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py te
 ```text
 [PASS] preview token sign -> verify roundtrip (exp-iat=1799)
 ...
-[PASS] workflow policy: preview window 1..1799s accepted, 1800s rejected
+[PASS] workflow policy: preview window 1..1800s accepted, 1800.5s+ rejected
 [offline-selfcheck] PASS 22 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
@@ -213,30 +213,30 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 8 个字段：
-`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时的 lock_version）、`iat`、`exp`、`kid`（密钥 id）、`nonce`（一次性随机串）。
+`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时页面的 published_version，端点据此拒绝已翻篇的旧预览）、`iat`、`exp`、`kid`（密钥 id）、`nonce`（一次性随机串）。
 `site_id` 不写入令牌，需要时由服务端从页面记录取（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
-读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、严格小于 1800 秒的有效期、`page_id` scope 与 nonce 一次性消费；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
+读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope、`ver` 与已发布版本一致、nonce 一次性消费；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
-内容只取 `published_version` 指向的已发布快照；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
+内容只取 `published_version` 指向的已发布快照；令牌的 `ver` 必须等于当前 `page.published_version`，页面重新发布后旧令牌 401 `PREVIEW_TOKEN_SCOPE_MISMATCH`；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
 同一 nonce 第二次到达在内容读取前返回 `401 PREVIEW_TOKEN_REPLAYED`。
 因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
 同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），nonce 只存一次性记录，令牌本身不落库、不写日志。
-签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_TOKEN_KID_UNKNOWN`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
-用 `Decimal(str(value))` 精确比较，实现是 `ttl >= 1800` 即拒绝——1800 秒本身（= 30 分钟整）也按拒绝处理，
-默认值取 1799 秒（严格小于 30 分钟的最大整秒值）；`1800`、`1800.5`、`1801` 全部落入拒绝分支。
+签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_TOKEN_KID_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
+用 `Decimal(str(value))` 精确比较，实现是 `ttl > 1800` 才拒绝——1800 秒本身（= 30 分钟整）允许，
+默认值取 1799 秒；`1800` 放行，`1800.5`、`1801` 落入拒绝分支。
 
 | `ttl_seconds` | 结果 |
 | --- | --- |
 | 0.5 / 0 / 负数 / 非数字（字符串、布尔、null） | `422 PREVIEW_TTL_INVALID` |
-| 1 / 900 / 1799 / 1799.5 / 1799.99 | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
-| 1800（30 分钟整）/ 1800.5 / 1801 / 3600 | `400 PREVIEW_TTL_TOO_LONG`，不返回令牌，响应体带 `max_seconds: 1800` |
+| 1 / 900 / 1799 / 1799.5 / 1799.99 / 1800（30 分钟整） | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
+| 1800.5 / 1800.9 / 1801 / 3600 | `400 PREVIEW_TTL_TOO_LONG`，不返回令牌，响应体带 `max_seconds: 1800` |
 
 - 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1799）；OpenAPI 里该字段声明了
-  `minimum: 1`、`exclusiveMaximum: 1800`、`type: number`。
+  `minimum: 1`、`maximum: 1800`、`type: number`。
 - 业务理由：预览给外部评审/客户看**已发布线上版本**（不是未发布草稿），够一轮评审即可，所以默认 1799 秒并在到期即失效；
   下界 1 秒与小数秒用于短时演示和「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
-- 编码窗口同样严格小于 1800 秒：`iat` 向上取整、`exp = iat + floor(ttl)`，窗口 = floor(ttl) <= 1799；
-  这样 `ttl=1799.99` 这类小数请求不会因取整被抬成 1800 秒窗口而遭自家校验端拒绝。
+- 编码窗口不超过 1800 秒：`iat` 向上取整、`exp = iat + floor(ttl)`，窗口 = floor(ttl) <= 1800；
+  这样 `ttl=1799.99` 这类小数请求不会因取整被抬成 1801 秒窗口而遭自家校验端拒绝。
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`401 PREVIEW_TOKEN_SCOPE_MISMATCH`
@@ -245,7 +245,7 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
   | 顺序 | 判据 | 不满足时 |
   | --- | --- | --- |
   | 1 | `exp > iat` | `401 PREVIEW_TOKEN_INVALID` |
-  | 2 | `exp - iat < 1800s`（1800 秒整也拒绝） | `401 PREVIEW_TOKEN_TOO_LONG` |
+  | 2 | `exp - iat <= 1800s`（1800 秒整允许，1801s 起拒绝） | `401 PREVIEW_TOKEN_TOO_LONG` |
   | 3 | `iat <= now + 5s`（只容忍签发时刻超前，`CLOCK_SKEW_SECONDS = 5`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
   | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
   | 5 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
@@ -257,7 +257,8 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
   公开预览路由 `GET /api/site-preview/{page_id}` 把路径参数传进来，跨页请求在取任何内容之前就被 401 拒绝；
   不传 `page_id` 的调用方只做签名与时间校验，路由层不会漏传。
   第 2、3 道都不看签发接口的 `ttl_seconds`，任何构建签出的令牌都过同一套闸门。用例：
-  `test_token_signed_outside_api_at_or_over_thirty_minutes_is_rejected_at_verification`（手工签名 1800 / 1801 / 3600 / 86400 均 401）、
+  `test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`（手工签名 1801 / 3600 / 86400 均 401）、
+  `test_exp_window_equal_to_1800_is_accepted_and_1801_rejected`（1800 放行、1801 拒绝）、
   `test_token_signed_outside_api_at_1799_seconds_is_accepted`（1799 秒 → 200）、
   `test_token_with_old_iat_but_unexpired_is_accepted`（iat = now − 900s、exp = now + 899s → 200 且剩余 899s）、
   `test_token_with_future_iat_is_rejected`（iat = now + 6s → `NOT_YET_VALID`；now + 5s 在容差内放行）、
@@ -345,7 +346,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `UNAUTHENTICATED` | 缺少或无法识别的 `X-Staff-Token` |
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
-| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat >= 1800s`：校验端拒绝任何有效期达到 30 分钟的令牌（1800 秒整也拒） |
+| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何有效期超过 30 分钟的令牌（1800 秒整允许） |
 | 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 5 秒以上（时钟偏差容差外） |
 | 401 | `PREVIEW_TOKEN_REPLAYED` | 同一 nonce 第二次消费：一次性令牌已用过 |
 | 401 | `PREVIEW_TOKEN_KID_UNKNOWN` | 令牌 `kid` 不在 `PREVIEW_SECRETS`/默认映射中（密钥已退役或配置缺失） |
@@ -361,7 +362,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
 | 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
-| 400 | `PREVIEW_TTL_TOO_LONG` | 签发端业务规则拒绝：`ttl_seconds >= 1800`（1800 秒本身也拒绝，1799 是最大允许值），附 `max_seconds=1800`；这是业务规则而非语法错误，422 留给 schema 校验 |
+| 400 | `PREVIEW_TTL_TOO_LONG` | 签发端业务规则拒绝：`ttl_seconds > 1800`（1800 秒整允许，1801 起拒绝），附 `max_seconds=1800`；这是业务规则而非语法错误，422 留给 schema 校验 |
 
 ## 测试
 
@@ -377,7 +378,7 @@ python -m pytest -q
 套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema（`cms_ci_<8hex>`）、跑迁移、用例结束后经守卫执行单条
 `DROP SCHEMA ... CASCADE`，不会碰默认 schema 的任何表。**绝不在生产 DSN 上跑**：必须显式设置 `TEST_DATABASE_URL`，
 且清理目标必须匹配 `^cms_ci_[0-9a-f]{8}$`，否则 `tests/test_policy_offline.py::test_cleanup_guard_*` 与运行时守卫都会拒绝。
-覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试；其中预览令牌的有效期边界（1799 放行 / 1800 拒绝）
+覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试；其中预览令牌的有效期边界（1799/1800 放行、1801 拒绝）
 与 5 秒超前容差、revalidate 的 nonce 一次性消费与 5 秒时间戳容差均有独立用例。
 
 与 version / revision 语义直接相关的用例：

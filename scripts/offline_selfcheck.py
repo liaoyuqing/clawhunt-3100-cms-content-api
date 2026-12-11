@@ -116,9 +116,13 @@ def scope_mismatch():
 
 def too_long_forged():
     # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门。
-    # 1800 秒是独占边界：exp-iat = 1800 必须被拒（严格小于 30 分钟）。
+    # 1800 秒（30 分钟整）允许；1801 秒起才拒（> 30 分钟）。
     payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID),
                "ver": 1, "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1800}
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
+    payload["exp"] = int(ISSUED_AT.timestamp()) + 1801
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     try:
@@ -126,11 +130,7 @@ def too_long_forged():
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
     else:
-        raise AssertionError("1800 秒令牌未被拒绝")
-    payload["exp"] = int(ISSUED_AT.timestamp()) + 1799
-    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
+        raise AssertionError("1801 秒令牌未被拒绝")
 
 
 def old_iat_still_valid():
@@ -196,9 +196,9 @@ def exp_is_ceil():
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     truncated = f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}"
-    # 伪造的 1799 秒窗口放行、1800 秒窗口被 401 拦下（闸门语义 = 编码窗口 >= 30 分钟即拒）
+    # 1800 秒窗口放行；1801 秒窗口被 401 拦下（闸门语义 = 编码窗口 > 30 分钟才拒）
     assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_AT_FRACTIONAL).version == 1
-    payload["exp"] = issued_epoch + 1800
+    payload["exp"] = issued_epoch + 1801
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     try:
@@ -206,26 +206,27 @@ def exp_is_ceil():
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
     else:
-        raise AssertionError("ceil 后的 1800 秒令牌未被拦下")
+        raise AssertionError("ceil 后的 1801 秒令牌未被拦下")
+    sign_preview_token(
+        ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, version=3,
+        issued_at=ISSUED_AT_FRACTIONAL, ttl_seconds=1800,
+    )
     try:
         sign_preview_token(
-            ZELF_CHECK_PHRASE,
-            page_id=PAGE_ID,
-            org_id=ORG_ID,
-            version=3,
-            issued_at=ISSUED_AT_FRACTIONAL,
-            ttl_seconds=1800,
+            ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, version=3,
+            issued_at=ISSUED_AT_FRACTIONAL, ttl_seconds=1801,
         )
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TTL_TOO_LONG"
     else:
-        raise AssertionError("签发端未拒绝 1800 秒")
+        raise AssertionError("签发端未拒绝 1801 秒")
 
 
 def ttl_edges():
     assert parse_ttl_seconds(1) == 1
     assert parse_ttl_seconds(1799) == 1799
-    for value, code in ((1800, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")):
+    assert parse_ttl_seconds(1800) == 1800
+    for value, code in ((1800.1, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")):
         try:
             parse_ttl_seconds(value)
         except PreviewTokenError as exc:
@@ -359,9 +360,9 @@ def workflow_permissions():
 
 
 def workflow_preview_window():
-    for ttl in (1, 900, 1799):
+    for ttl in (1, 900, 1799, 1800):
         assert check_preview_window(ttl) == float(ttl)
-    for ttl, code in ((1800, "PREVIEW_TTL_TOO_LONG"), (1800.5, "PREVIEW_TTL_TOO_LONG"), (1801, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID")):
+    for ttl, code in ((1800.5, "PREVIEW_TTL_TOO_LONG"), (1801, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID")):
         try:
             check_preview_window(ttl)
         except PolicyError as exc:
@@ -393,7 +394,7 @@ def main() -> int:
         ("expired token -> PREVIEW_TOKEN_EXPIRED", expired),
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
         ("token scope: page A token on page B -> PREVIEW_TOKEN_SCOPE_MISMATCH", scope_mismatch),
-        ("forged 1800s token -> PREVIEW_TOKEN_TOO_LONG (1799s passes)", too_long_forged),
+        ("forged 1800s token accepted, 1801s -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1799s window at fractional second passes", exp_is_ceil),
         ("old iat (now-600s) still valid: expiry only from exp -> accepted", old_iat_still_valid),
         ("future iat: now+6s rejected, now+5s accepted (5s skew)", future_iat),
@@ -410,7 +411,7 @@ def main() -> int:
         ("workflow policy: rollback to unpublished -> 404 REVISION_NOT_FOUND", workflow_rollback_target),
         ("workflow policy: cross-org page -> 404 PAGE_NOT_FOUND", workflow_cross_org),
         ("workflow policy: editor cannot publish, publisher cannot submit", workflow_permissions),
-        ("workflow policy: preview window 1..1799s accepted, 1800s rejected", workflow_preview_window),
+        ("workflow policy: preview window 1..1800s accepted, 1800.5s+ rejected", workflow_preview_window),
     ]
     for name, fn in checks:
         check(name, fn)

@@ -97,7 +97,7 @@ class Settings(BaseSettings):
     site_revalidate_secret: str = Field(description="revalidate 请求体 HMAC 密钥；无默认值，缺失/空白/过短/占位值即启动失败")
     preview_secrets: dict[str, str] = Field(default_factory=dict, description="kid→secret 轮换映射（PREVIEW_SECRETS JSON）；为空时回落到 SITE_PREVIEW_SECRET/kid=v1")
     preview_active_kid: str = Field(default="v1", description="当前签发使用的 kid，必须存在于 preview_secrets（为空映射时固定 v1）")
-    preview_ttl_seconds: int = Field(default=1799, ge=60, le=1799, description="默认 1799 秒：严格小于 30 分钟，1800 秒本身按拒绝处理")
+    preview_ttl_seconds: int = Field(default=1799, ge=60, le=1800, description="默认 1799 秒；AC3 上限 1800 秒，1800 秒允许，超过才拒绝")
     revalidate_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     db_schema: str | None = Field(default=None, description="把会话 search_path 指到一次性 schema，测试用")
     sql_echo: bool = False

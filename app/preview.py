@@ -1,4 +1,4 @@
-"""预览令牌：HMAC-SHA256 签名、严格小于 30 分钟过期、只读单个页面。"""
+"""预览令牌：HMAC-SHA256 签名、不超过 30 分钟过期、只读单个页面。"""
 
 from __future__ import annotations
 
@@ -14,9 +14,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 TOKEN_PREFIX = "v1"
-# 有效期口径：AC3 要求「超过 30 分钟的预览令牌被拒绝」，这里按严格小于处理——
-# MAX_TTL_SECONDS 是独占边界，ttl >= 1800 一律拒绝（1800 秒整本身也拒绝），
-# 默认值取 1799 秒，是严格小于 30 分钟的最大整秒值。区间内允许小数秒。
+# 有效期口径：AC3 要求「超过 30 分钟的预览令牌被拒绝」：MAX_TTL_SECONDS 是上限，ttl > 1800 才拒绝，1800 秒整允许；
+# 默认值仍取 1799 秒；区间内允许小数秒。
 MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
 DEFAULT_TTL_SECONDS = 1799
@@ -37,7 +36,7 @@ class PreviewTokenError(Exception):
 
 
 def parse_ttl_seconds(raw: object) -> Decimal:
-    """ttl_seconds 转 Decimal 精确比较：缺失/非数字/< 1 是请求体校验错误（422），>= 1800 是业务规则拒绝（400）。
+    """ttl_seconds 转 Decimal 精确比较：缺失/非数字/< 1 是请求体校验错误（422）， > 1800 是业务规则拒绝（400）。
 
     用 Decimal(str(raw)) 而不是 float 比较，1799.99 这类小数秒不会被二进制浮点抬成 1800。
     """
@@ -46,11 +45,11 @@ def parse_ttl_seconds(raw: object) -> Decimal:
     ttl = Decimal(str(raw))
     if not ttl.is_finite() or ttl < MIN_TTL:
         raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒")
-    if ttl >= MAX_TTL:
+    if ttl > MAX_TTL:
         raise PreviewTokenError(
             "PREVIEW_TTL_TOO_LONG",
             400,
-            f"预览令牌有效期必须严格小于 {MAX_TTL_SECONDS} 秒（30 分钟），{MAX_TTL_SECONDS} 秒本身按拒绝处理，请改用 {DEFAULT_TTL_SECONDS} 秒",
+            f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟），{MAX_TTL_SECONDS} 秒允许，超过才拒绝",
         )
     return ttl
 
@@ -104,8 +103,8 @@ def sign_preview_token(
     "ver": int(version),
     "kid": str(kid),
     "nonce": nonce or uuid.uuid4().hex,
-    # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1799，严格小于 1800 秒独占边界。
-    # 若 exp 也向上取整，fractional ttl（如 1799.99）会被抬成 1800 秒窗口而遭自家校验端拒绝，
+    # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1800，1800 秒整允许。
+    # 若 exp 也向上取整，fractional ttl（如 1799.99）可能被抬到 1801 秒窗口而遭自家校验端拒绝，
     # 故 exp 用 ttl 的整数部分，窗口只会比真实时长偏短（提前失效，安全方向），绝不会跨过边界。
     "iat": math.ceil(issued_at.timestamp()),
     "exp": math.ceil(issued_at.timestamp()) + int(ttl),
@@ -119,7 +118,7 @@ def verify_preview_token(
   secret: str, token: str, *, now: datetime, page_id: uuid.UUID | None = None,
   secrets: Mapping[str, str] | None = None,
 ) -> PreviewClaims:
-  """校验 HMAC 签名、TTL<1800、绝对过期、page scope 与 kid；任一不合法抛 PreviewTokenError。"""
+  """校验 HMAC 签名、TTL<=1800、绝对过期、page scope 与 kid；任一不合法抛 PreviewTokenError。"""
   if now.tzinfo is None:
     now = now.replace(tzinfo=timezone.utc)
   parts = token.split(".") if token else []
@@ -154,8 +153,8 @@ def verify_preview_token(
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "令牌内容不完整") from exc
   if claims.expires_at <= claims.issued_at:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "exp 必须晚于 iat")
-  if claims.expires_at - claims.issued_at >= timedelta(seconds=MAX_TTL_SECONDS):
-    raise PreviewTokenError("PREVIEW_TOKEN_TOO_LONG", 401, "有效期必须严格小于 1800 秒")
+  if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
+    raise PreviewTokenError("PREVIEW_TOKEN_TOO_LONG", 401, "有效期不得超过 1800 秒")
   if claims.issued_at > now + timedelta(seconds=CLOCK_SKEW_SECONDS):
     raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, "令牌尚未生效")
   if now >= claims.expires_at:

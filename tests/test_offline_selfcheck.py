@@ -88,10 +88,10 @@ def test_offline_tampered_signature_is_rejected():
     assert excinfo.value.code == "PREVIEW_TOKEN_INVALID"
 
 
-def test_offline_forged_at_or_over_thirty_minutes_is_rejected():
-    """独占边界：exp-iat = 1800 与 1801 都必须 401 TOO_LONG，1799 才放行。"""
+def test_offline_forged_over_thirty_minutes_is_rejected():
+    """边界：exp-iat = 1800 放行，1801 起必须 401 TOO_LONG。"""
     epoch = int(ISSUED_AT.timestamp())
-    for window in (1800, 1801):
+    for window in (1801, 1802):
         token = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1, "iat": epoch, "exp": epoch + window})
         with pytest.raises(PreviewTokenError) as excinfo:
             verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
@@ -120,18 +120,18 @@ def test_offline_fractional_ttl_window_never_reaches_1800():
 
 
 def test_offline_ttl_at_or_over_limit_is_rejected_by_signer():
-    for ttl in (1800, 1800.9):
+    for ttl in (1800.9, 1801):
         with pytest.raises(PreviewTokenError) as excinfo:
             _sign(ttl, ISSUED_FRACTIONAL)
         assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
 
 
-@pytest.mark.parametrize("value", [1, 900, 1799])
+@pytest.mark.parametrize("value", [1, 900, 1799, 1800])
 def test_offline_ttl_edges_ok(value):
     assert parse_ttl_seconds(value) == value
 
 
-@pytest.mark.parametrize("value, code", [(1800, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")])
+@pytest.mark.parametrize("value, code", [(1800.1, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")])
 def test_offline_ttl_edges_rejected(value, code):
     with pytest.raises(PreviewTokenError) as excinfo:
         parse_ttl_seconds(value)

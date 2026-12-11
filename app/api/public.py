@@ -75,9 +75,13 @@ def read_preview_page(
     ).scalar_one_or_none()
     if page is None:
         raise api_error(404, "PAGE_NOT_FOUND", "页面不存在")
+    if page.published_version <= 0:
+        raise api_error(404, "PAGE_NOT_PUBLISHED", "页面尚未发布，没有可预览的线上版本")
+    if claims.version != page.published_version:
+        raise api_error(401, "PREVIEW_TOKEN_SCOPE_MISMATCH", "预览令牌绑定的已发布版本已变更")
+    snapshot = workflow.published_content(session, page)
     if not consume_preview_nonce(session, claims.nonce, clock()):
         raise api_error(401, "PREVIEW_TOKEN_REPLAYED", "预览令牌已被使用（nonce 一次性）")
-    snapshot = workflow.published_content(session, page)
     return PreviewPageOut(
         page_id=page.id,
         site_id=page.site_id,

@@ -137,12 +137,12 @@ def test_permission_matrix(roles, action, allowed):
 # ---------- 令牌窗口策略（AC3） ----------
 
 
-@pytest.mark.parametrize("ttl", [1, 900, 1799, 1799.5, 1799.99])
+@pytest.mark.parametrize("ttl", [1, 900, 1799, 1799.5, 1799.99, 1800])
 def test_preview_window_within_thirty_minutes_is_accepted(ttl):
     assert policy.check_preview_window(ttl) == float(ttl)
 
 
-@pytest.mark.parametrize("ttl", [1800, 1800.5, 1801, 3600])
+@pytest.mark.parametrize("ttl", [1800.5, 1801, 3600])
 def test_preview_window_at_or_over_thirty_minutes_is_rejected(ttl):
     with pytest.raises(PolicyError) as excinfo:
         policy.check_preview_window(ttl)

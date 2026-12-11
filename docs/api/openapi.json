@@ -924,8 +924,8 @@
         "properties": {
           "ttl_seconds": {
             "default": 1799,
-            "description": "实现为严格小于 1800 秒才放行（AC3：超过 30 分钟的预览令牌被拒绝）：1800 秒本身按拒绝处理，默认取 1799 秒；ttl_seconds >= 1800 返回 400 PREVIEW_TTL_TOO_LONG（业务规则拒绝，附 max_seconds），低于 1 秒或不是数字返回 422 PREVIEW_TTL_INVALID（请求体字段校验），(0, 1800) 区间内允许小数秒",
-            "exclusiveMaximum": 1800.0,
+            "description": "实现为不超过 1800 秒才放行（AC3：超过 30 分钟的预览令牌被拒绝）：1800 秒允许，超过才拒绝，默认取 1799 秒；ttl_seconds > 1800 返回 400 PREVIEW_TTL_TOO_LONG（业务规则拒绝，附 max_seconds），低于 1 秒或不是数字返回 422 PREVIEW_TTL_INVALID（请求体字段校验），(0, 1800] 区间内允许小数秒",
+            "maximum": 1800.0,
             "minimum": 1.0,
             "title": "预览令牌有效期（秒）",
             "type": "number"

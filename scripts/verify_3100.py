@@ -16,9 +16,12 @@ def hmac():
     t,_=sign_preview_token(S,page_id=P,org_id=O,version=3,issued_at=N,ttl_seconds=1799)
     assert verify_preview_token(S,t,now=N,page_id=P).org_id==O
 def ttl():
-    try: sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N,ttl_seconds=1800)
+    for ttl in (1799,1800):
+        tok,_=sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N,ttl_seconds=ttl)
+        assert verify_preview_token(S,tok,now=N).page_id==P
+    try: sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N,ttl_seconds=1801)
     except PreviewTokenError as e: assert e.code=="PREVIEW_TTL_TOO_LONG"
-    else: raise AssertionError("1800 未拒绝")
+    else: raise AssertionError("1801 未拒绝")
 def state():
     t,_=sign_preview_token(S,page_id=P,org_id=O,version=1,issued_at=N)
     try: verify_preview_token(S,t,now=N+timedelta(seconds=1800))
