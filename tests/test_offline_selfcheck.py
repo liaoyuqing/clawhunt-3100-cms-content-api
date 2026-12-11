@@ -222,7 +222,7 @@ def test_offline_selfcheck_script_reports_all_checks_passing():
     assert completed.returncode == 0, completed.stdout + completed.stderr
     lines = completed.stdout.strip().splitlines()
     assert "[FAIL]" not in completed.stdout
-    assert lines[-2] == "[offline-selfcheck] PASS 18 checks"
+    assert lines[-2] == "[offline-selfcheck] PASS 21 checks"
     assert lines[-1] == "OFFLINE_SELFCHECK_EXIT=0"
 
 
@@ -237,3 +237,42 @@ def test_offline_conflict_type_separates_version_and_state():
     assert stale.value.as_detail()["conflict_type"] == "version"
     assert state.value.code == "INVALID_STATE"
     assert state.value.as_detail()["conflict_type"] == "state"
+
+def test_offline_far_past_iat_is_rejected():
+    """第 4 道判定（离线）：iat 早于校验方 600 秒即 401 IAT_SKEW，不依赖数据库。"""
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload = {
+        "v": 1,
+        "pid": str(PAGE_ID),
+        "oid": str(ORG_ID),
+        "sid": str(SITE_ID),
+        "ver": 1,
+        "iat": int(now.timestamp()) - 600,
+        "exp": int(now.timestamp()) + 300,
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
+    assert excinfo.value.code == "PREVIEW_TOKEN_IAT_SKEW"
+    assert excinfo.value.status_code == 401
+
+
+def test_offline_future_iat_is_rejected():
+    """第 4 道判定（离线）：iat 晚于校验方 600 秒即 401 NOT_YET_VALID。"""
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload = {
+        "v": 1,
+        "pid": str(PAGE_ID),
+        "oid": str(ORG_ID),
+        "sid": str(SITE_ID),
+        "ver": 1,
+        "iat": int(now.timestamp()) + 600,
+        "exp": int(now.timestamp()) + 600 + 1800,
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
+    assert excinfo.value.code == "PREVIEW_TOKEN_NOT_YET_VALID"
+    assert excinfo.value.status_code == 401

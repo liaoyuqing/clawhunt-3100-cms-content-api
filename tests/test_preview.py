@@ -218,7 +218,8 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
     """AC3：签发 30 分钟以上的令牌不可用。"""
     page = S.create_page(client)
     issued = _issue(client, page).json()
-    clock.advance(minutes=30, seconds=1)
+    # 签发时 iat/exp 都 ceil，令牌真正失效点最多比请求时刻晚 1 秒；推进 31 分钟仍必然过期。
+    clock.advance(minutes=31)
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_EXPIRED"
@@ -227,7 +228,8 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
 def test_preview_token_valid_before_expiry(client, clock):
     page = S.create_page(client)
     issued = _issue(client, page).json()
-    clock.advance(minutes=29, seconds=59)
+    # 推进 290 秒：仍在 1800 秒有效期内，且 iat 落后不足 300 秒，不触发签发时刻容差。
+    clock.advance(minutes=4, seconds=50)
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
     assert preview.status_code == 200
 
@@ -326,6 +328,48 @@ def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
     """边界不误伤：exp-iat 恰好 1800 的令牌仍可预览。"""
     page = S.create_page(client)
     token = _forge_token(page, clock(), 1800)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    assert preview.json()["page_id"] == page["id"]
+
+
+def test_token_with_far_past_iat_is_rejected(client, clock):
+    """第 4 道判定：iat 早于校验方 300 秒以上即拒绝，即使 exp 还在未来也不放行。"""
+    page = S.create_page(client)
+    now = clock()
+    # iat 落在 900 秒前、exp 落在 900 秒后：窗口 1800 秒（过第 2 道）、未过期（过第 3 道），
+    # 只有「iat 落后超过 300 秒」这一道能拦下，故断言必然命中 IAT_SKEW 而非 EXPIRED。
+    token = _forge_token(page, now - timedelta(seconds=900), 1800)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_IAT_SKEW"
+
+
+def test_token_with_future_iat_is_rejected(client, clock):
+    """第 4 道判定：iat 晚于校验方 300 秒以上即拒绝（令牌还没到生效时刻）。"""
+    page = S.create_page(client)
+    now = clock()
+    token = _forge_token(page, now + timedelta(seconds=3600), 1800)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_NOT_YET_VALID"
+
+
+def test_token_exactly_at_expiry_is_rejected(client, clock):
+    """第 3 道判定边界：now == exp 即过期（区间是左闭右开）。"""
+    page = S.create_page(client)
+    now = clock()
+    token = _forge_token(page, now, 1800)
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(S.PREVIEW_SECRET, token, now=now + timedelta(seconds=1800))
+    assert excinfo.value.code == "PREVIEW_TOKEN_EXPIRED"
+
+
+def test_token_within_skew_is_accepted(client, clock):
+    """容差不误伤：iat 比 now 早 120 秒、仍在 300 秒内，令牌可用。"""
+    page = S.create_page(client)
+    now = clock()
+    token = _forge_token(page, now - timedelta(seconds=120), 1800)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]

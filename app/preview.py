@@ -19,6 +19,8 @@ MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 1800
 MIN_TTL = Decimal(MIN_TTL_SECONDS)
 MAX_TTL = Decimal(MAX_TTL_SECONDS)
+# 校验端签发时刻合理性容差：iat 与校验方当前时钟相差超过该值即拒绝（容忍正常时钟漂移）。
+CLOCK_SKEW_SECONDS = 300
 
 
 class PreviewTokenError(Exception):
@@ -120,10 +122,19 @@ def verify_preview_token(secret: str, token: str, *, now: datetime) -> PreviewCl
     )
   except (ValueError, KeyError, TypeError) as exc:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌内容不完整") from exc
-  # 校验端独立兜底：不论令牌由哪个构建签出，签发时长（exp - iat）超过 30 分钟一律拒绝，
-  # 使 AC3 不只依赖签发接口的 ttl 参数。
+  # 校验端五道判定，顺序固定（判据互不重叠，改顺序不改变结果，但保持可读与可回归）：
+  # 1) exp 必须晚于 iat，2) 签发时长不得超过 30 分钟，3) 签发时刻不得超前容差，
+  # 4) 绝对过期，5) 签发时刻不得落后容差。第 2、3、5 道不依赖签发接口，任何构建签出的令牌都过同一套闸门。
+  # 第 3 道（iat 超前）必须在第 4 道之前：否则一个"有效期起点在未来"的令牌会先被判成已过期。
+  if claims.expires_at <= claims.issued_at:
+    raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "预览令牌有效期不合法（exp 必须晚于 iat）")
   if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
     raise PreviewTokenError("PREVIEW_TOKEN_TOO_LONG", 401, f"预览令牌有效期超过 {MAX_TTL_SECONDS} 秒（30 分钟），拒绝使用")
+  skew = timedelta(seconds=CLOCK_SKEW_SECONDS)
+  if claims.issued_at > now + skew:
+    raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, f"预览令牌签发时刻晚于当前时间 {CLOCK_SKEW_SECONDS} 秒以上，拒绝使用")
   if now >= claims.expires_at:
     raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "预览令牌已过期")
+  if claims.issued_at < now - skew:
+    raise PreviewTokenError("PREVIEW_TOKEN_IAT_SKEW", 401, f"预览令牌签发时刻早于当前时间 {CLOCK_SKEW_SECONDS} 秒以上，拒绝使用")
   return claims

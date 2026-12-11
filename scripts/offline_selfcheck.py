@@ -115,6 +115,49 @@ def too_long_forged():
         raise AssertionError("1801 秒令牌未被拒绝")
 
 
+def far_past_iat():
+    # 第 4 道判定：iat 早于校验方 600 秒（超 300 秒容差），exp 仍在未来 300 秒（不触发第 2、3 道）
+    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
+               "iat": int(ISSUED_AT.timestamp()) - 600, "exp": int(ISSUED_AT.timestamp()) + 300}
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    try:
+        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
+    except PreviewTokenError as exc:
+        assert exc.code == "PREVIEW_TOKEN_IAT_SKEW"
+    else:
+        raise AssertionError("iat 早于当前 3600 秒的令牌未被拒绝")
+
+
+def future_iat():
+    # 第 4 道判定：iat 晚于校验方 600 秒 -> 令牌尚未生效；exp = iat + 1800 使时长恰好 30 分钟
+    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
+               "iat": int(ISSUED_AT.timestamp()) + 600, "exp": int(ISSUED_AT.timestamp()) + 600 + 1800}
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    try:
+        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
+    except PreviewTokenError as exc:
+        assert exc.code == "PREVIEW_TOKEN_NOT_YET_VALID"
+    else:
+        raise AssertionError("iat 晚于当前 3600 秒的令牌未被拒绝")
+
+
+def skew_within_tolerance():
+    # 容差不误伤：iat 早于 now 120 秒、exp = iat + 1800，四道判定全部通过
+    token, _ = sign_preview_token(
+        ZELF_CHECK_PHRASE,
+        page_id=PAGE_ID,
+        org_id=ORG_ID,
+        site_id=SITE_ID,
+        version=1,
+        issued_at=ISSUED_AT - timedelta(seconds=120),
+        ttl_seconds=1800,
+    )
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+
+
 def exp_is_ceil():
     # iat 与 exp 都向上取整：签发时刻带 900ms 时，1800 秒的令牌编码出的窗口仍是 1800，
     # 必须被自己的校验端放行；而签发端对 1800.9 秒的请求照旧 422。
@@ -335,6 +378,9 @@ def main() -> int:
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
         ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
+        ("far past iat (now-3600s) -> PREVIEW_TOKEN_IAT_SKEW", far_past_iat),
+        ("future iat (now+3600s) -> PREVIEW_TOKEN_NOT_YET_VALID", future_iat),
+        ("iat within 300s skew -> accepted", skew_within_tolerance),
         ("parse_ttl_seconds edges: 1 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
         ("revalidate body JSON + ts/nonce-bound sha256= signature", revalidate_body_and_header),
         ("revalidate runtime target swap -> rejected, no request", revalidate_target_rejected),

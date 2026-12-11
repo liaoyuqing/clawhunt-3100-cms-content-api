@@ -90,12 +90,12 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 [PASS] preview token sign -> verify roundtrip (exp-iat=1800)
 ...
 [PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
-[offline-selfcheck] PASS 18 checks
+[offline-selfcheck] PASS 21 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...................................                                      [100%]
 ```
 
-即 15 项自检全 PASS、退出码 0；两个离线测试文件共 51 条用例全绿、退出码 0。
+即 21 项自检全 PASS、退出码 0；两个离线测试文件共 63 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -123,7 +123,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-   预期：全绿（进度行 `[100%]`，当前 156 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
+   预期：全绿（进度行 `[100%]`，当前 193 条），退出码 0。测试自己建一次性 schema（`cms_test_<随机后缀>`）并在结束时
    **先 `DROP TABLE` 清空该 schema 的全部表、再 `DROP SCHEMA`（不带 CASCADE）**，public schema 与默认库表不受影响。
 5. 跑冒烟：`python scripts/smoke_http.py`（前置见「端到端冒烟」）
    预期：15 行 `[PASS]` + `SMOKE RESULT: PASS`，退出码 0；失败时打印 `SMOKE RESULT: FAIL`，退出码 1。
@@ -218,10 +218,23 @@ draft/published --archive--> archived   （published 归档时一并下线）
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
-- **校验端独立兜底**：签名与 exp 校验通过后，再判 `expires_at - issued_at > 1800s` → `401 PREVIEW_TOKEN_TOO_LONG`。
-  即使令牌来自别的构建、别的签发路径或密钥泄露，冷却期超过 30 分钟的一律不可用，所以 AC3 不只依赖签发接口的 `ttl_seconds`。
-  用例：`test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`（手工签名 1801 / 3600 / 86400 均 401）
-  与 `test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）。
+- **校验端五道判定**（`app/preview.py::verify_preview_token`，签名校验通过后按固定顺序执行）：
+
+  | 顺序 | 判据 | 不满足时 |
+  | --- | --- | --- |
+  | 1 | `exp > iat` | `401 PREVIEW_TOKEN_INVALID` |
+  | 2 | `exp - iat <= 1800s` | `401 PREVIEW_TOKEN_TOO_LONG` |
+  | 3 | `iat <= now + 300s`（时钟偏差容差 `CLOCK_SKEW_SECONDS`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
+  | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
+  | 5 | `iat >= now - 300s`（签发时刻不得落后容差） | `401 PREVIEW_TOKEN_IAT_SKEW` |
+
+  第 3 道必须排在过期判定之前：`iat` 落在未来的令牌若先比 `exp`，会被误报成「已过期」而不是「尚未生效」。
+  第 2、3、5 道都不看签发接口的 `ttl_seconds`：令牌有效期以 `iat` 为起点，`iat` 远在过去的令牌即使 `exp` 还在未来也不该有 30 分钟寿命，
+  所以任何构建、任何路径签出的令牌都过同一套闸门。用例：`test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`
+  （手工签名 1801 / 3600 / 86400 均 401）、`test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）、
+  `test_token_with_far_past_iat_is_rejected`（iat = now − 900s、exp = now + 900s → `IAT_SKEW`）、`test_token_with_future_iat_is_rejected`
+  （iat = now + 3600s → `NOT_YET_VALID`）、`test_token_exactly_at_expiry_is_rejected`（now == exp → `EXPIRED`）、
+  `test_token_within_skew_is_accepted`（iat = now − 120s、exp = now + 1680s → 200）。
 
 ## 发布后重新生成
 
@@ -302,6 +315,8 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
 | 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何冷却期超过 30 分钟的令牌 |
+| 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 300 秒以上（时钟偏差容差外） |
+| 401 | `PREVIEW_TOKEN_IAT_SKEW` | 令牌 `iat` 早于校验方当前时间 300 秒以上（签发时刻不合理） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
