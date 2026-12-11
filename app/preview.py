@@ -96,8 +96,13 @@ def sign_preview_token(
   return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", expires_at
 
 
-def verify_preview_token(secret: str, token: str, *, now: datetime) -> PreviewClaims:
-  """校验签名与有效期；任何不合法都抛 PreviewTokenError。"""
+def verify_preview_token(
+  secret: str, token: str, *, now: datetime, page_id: uuid.UUID | None = None
+) -> PreviewClaims:
+  """校验签名、有效期与页面 scope；任何不合法都抛 PreviewTokenError。
+
+  page_id 非空时执行第 6 道判定：令牌只对签发时绑定的页面有效，跨页一律 401。
+  """
   if now.tzinfo is None:
     now = now.replace(tzinfo=timezone.utc)
   parts = token.split(".") if token else []
@@ -137,4 +142,6 @@ def verify_preview_token(secret: str, token: str, *, now: datetime) -> PreviewCl
     raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "预览令牌已过期")
   if claims.issued_at < now - skew:
     raise PreviewTokenError("PREVIEW_TOKEN_IAT_SKEW", 401, f"预览令牌签发时刻早于当前时间 {CLOCK_SKEW_SECONDS} 秒以上，拒绝使用")
+  if page_id is not None and claims.page_id != page_id:
+    raise PreviewTokenError("PREVIEW_TOKEN_SCOPE_MISMATCH", 401, "预览令牌不能用于其他页面（scope 绑定 page_id）")
   return claims

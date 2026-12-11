@@ -222,7 +222,7 @@ def test_offline_selfcheck_script_reports_all_checks_passing():
     assert completed.returncode == 0, completed.stdout + completed.stderr
     lines = completed.stdout.strip().splitlines()
     assert "[FAIL]" not in completed.stdout
-    assert lines[-2] == "[offline-selfcheck] PASS 21 checks"
+    assert lines[-2] == "[offline-selfcheck] PASS 22 checks"
     assert lines[-1] == "OFFLINE_SELFCHECK_EXIT=0"
 
 
@@ -256,6 +256,17 @@ def test_offline_far_past_iat_is_rejected():
         verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
     assert excinfo.value.code == "PREVIEW_TOKEN_IAT_SKEW"
     assert excinfo.value.status_code == 401
+
+
+def test_offline_token_scope_is_bound_to_page():
+    """第 6 道判定（离线）：同一令牌换页面校验即 401 SCOPE_MISMATCH，不依赖数据库。"""
+    token, _ = _sign(1800)
+    other = uuid.UUID("44444444-4444-4444-8444-444444444444")
+    with pytest.raises(PreviewTokenError) as excinfo:
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=other)
+    assert excinfo.value.code == "PREVIEW_TOKEN_SCOPE_MISMATCH"
+    assert excinfo.value.status_code == 401
+    assert verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=PAGE_ID).page_id == PAGE_ID
 
 
 def test_offline_future_iat_is_rejected():

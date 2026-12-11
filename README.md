@@ -90,12 +90,12 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 [PASS] preview token sign -> verify roundtrip (exp-iat=1800)
 ...
 [PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
-[offline-selfcheck] PASS 21 checks
+[offline-selfcheck] PASS 22 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
 ```
 
-即 21 项自检全 PASS、退出码 0；两个离线测试文件共 63 条用例全绿、退出码 0。
+即 22 项自检全 PASS、退出码 0；两个离线测试文件共 64 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -217,8 +217,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
   下界 1 秒与小数秒用于短时演示和「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
-- 令牌与页面不匹配：`403 PREVIEW_TOKEN_SCOPE`
-- **校验端五道判定**（`app/preview.py::verify_preview_token`，签名校验通过后按固定顺序执行）：
+- 令牌与页面不匹配：`401 PREVIEW_TOKEN_SCOPE_MISMATCH`
+- **校验端六道判定**（`app/preview.py::verify_preview_token`，签名校验通过后按固定顺序执行）：
 
   | 顺序 | 判据 | 不满足时 |
   | --- | --- | --- |
@@ -227,8 +227,12 @@ draft/published --archive--> archived   （published 归档时一并下线）
   | 3 | `iat <= now + 300s`（时钟偏差容差 `CLOCK_SKEW_SECONDS`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
   | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
   | 5 | `iat >= now - 300s`（签发时刻不得落后容差） | `401 PREVIEW_TOKEN_IAT_SKEW` |
+  | 6 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
 
   第 3 道必须排在过期判定之前：`iat` 落在未来的令牌若先比 `exp`，会被误报成「已过期」而不是「尚未生效」。
+  第 6 道在时间闸门之后执行：`verify_preview_token(..., page_id=<请求页面>)` 直接比对 claims 的 `pid`，
+  公开预览路由 `GET /api/site-preview/{page_id}` 把路径参数传进来，跨页请求在取任何内容之前就被 401 拒绝；
+  不传 `page_id` 的调用方只做签名与时间校验，路由层不会漏传。
   第 2、3、5 道都不看签发接口的 `ttl_seconds`：令牌有效期以 `iat` 为起点，`iat` 远在过去的令牌即使 `exp` 还在未来也不该有 30 分钟寿命，
   所以任何构建、任何路径签出的令牌都过同一套闸门。用例：`test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`
   （手工签名 1801 / 3600 / 86400 均 401）、`test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）、
@@ -318,7 +322,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 300 秒以上（时钟偏差容差外） |
 | 401 | `PREVIEW_TOKEN_IAT_SKEW` | 令牌 `iat` 早于校验方当前时间 300 秒以上（签发时刻不合理） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
-| 403 | `PREVIEW_TOKEN_SCOPE` | 预览令牌与目标页面不匹配 |
+| 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
 | 404 | `REVISION_NOT_FOUND` | rollback 的目标 version 不是已发布版本（`detail.version` + `detail.published_versions`） |
 | 409 | `VERSION_CONFLICT` | 乐观锁冲突（`detail.conflict_type="version"`）：请求体 `version` 与当前版本不一致，附 `current_version`、`expected_version` |

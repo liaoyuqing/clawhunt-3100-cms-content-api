@@ -101,6 +101,20 @@ def tampered():
         raise AssertionError("篡改签名未被拒绝")
 
 
+def scope_mismatch():
+    # 第 6 道：令牌只对签发时绑定的 page_id 有效；同页放行、跨页 401 SCOPE_MISMATCH
+    token, _ = sign(1800)
+    other = uuid.UUID("44444444-4444-4444-8444-444444444444")
+    try:
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=other)
+    except PreviewTokenError as exc:
+        assert exc.code == "PREVIEW_TOKEN_SCOPE_MISMATCH" and exc.status_code == 401
+    else:
+        raise AssertionError("跨页预览令牌未被拒绝")
+    claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=PAGE_ID)
+    assert claims.page_id == PAGE_ID
+
+
 def too_long_forged():
     # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
@@ -376,6 +390,7 @@ def main() -> int:
         ("preview token sign -> verify roundtrip (exp-iat=1800)", roundtrip),
         ("expired token -> PREVIEW_TOKEN_EXPIRED", expired),
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
+        ("token scope: page A token on page B -> PREVIEW_TOKEN_SCOPE_MISMATCH", scope_mismatch),
         ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
         ("far past iat (now-3600s) -> PREVIEW_TOKEN_IAT_SKEW", far_past_iat),

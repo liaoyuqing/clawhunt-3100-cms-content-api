@@ -245,12 +245,66 @@ def test_preview_token_rejects_tampering(client):
 
 
 def test_preview_token_is_scoped_to_one_page(client):
-    first = S.create_page(client, slug="membership")
-    second = S.create_page(client, slug="pricing", title="会员价格")
+    first = S.create_page(client, slug="membership", title="会员空间介绍")
+    second = S.create_page(client, slug="pricing", title="内部价格表")
     token = _issue(client, first).json()["token"]
     preview = client.get(f"/api/site-preview/{second['id']}?token={token}")
-    assert preview.status_code == 403
-    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_SCOPE"
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_SCOPE_MISMATCH"
+    assert "内部价格表" not in preview.text and "pricing" not in preview.text
+
+
+def test_preview_token_reads_its_own_page(client):
+    page = S.create_page(client)
+    token = _issue(client, page).json()["token"]
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    assert preview.json()["page_id"] == page["id"]
+
+
+def test_payload_without_page_id_is_rejected(client, clock):
+    """第 6 道：payload 缺 pid 不能被当成「任意页面可读」，一律 401。"""
+    page = S.create_page(client)
+    now = clock()
+    payload = {"v": 1, "oid": str(S.ORG_ID), "sid": str(S.SITE_ID), "ver": 1,
+               "iat": int(now.timestamp()), "exp": int(now.timestamp()) + 600}
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    preview = client.get(f"/api/site-preview/{page['id']}?token={TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
+
+
+def test_tampered_page_id_in_payload_is_rejected(client):
+    first = S.create_page(client, slug="membership")
+    second = S.create_page(client, slug="pricing")
+    token = _issue(client, first).json()["token"]
+    head, body, signature = token.split(".")
+    payload = json.loads(_b64url_decode(body))
+    payload["pid"] = str(second["id"])
+    forged = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    preview = client.get(f"/api/site-preview/{second['id']}?token={head}.{forged}.{signature}")
+    assert preview.status_code == 401
+    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
+
+
+def test_scope_binding_survives_rollback_and_publish(client):
+    page = S.publish_page(client, S.create_page(client, slug="membership"), blocks=[S.hero_block("线上首屏")])["page"]
+    other = S.create_page(client, slug="pricing", title="会员价格")
+    token = _issue(client, page).json()["token"]
+    live_version = page.get("live_version", page["version"])
+    rolled = client.post(
+        f"/api/site-admin/pages/{page['id']}/rollback/{live_version}",
+        json={"version": page["version"]},
+        headers=S.auth(S.ADMIN),
+    )
+    assert rolled.status_code == 200, rolled.text
+    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
+    assert client.get(f"/api/site-preview/{other['id']}?token={token}").status_code == 401
+    again = S.approve_page(client, S.submit_page(client, rolled.json()))["page"]
+    assert again["version"] > page["version"]
+    assert client.get(f"/api/site-preview/{page['id']}?token={token}").status_code == 200
+    assert client.get(f"/api/site-preview/{other['id']}?token={token}").status_code == 401
 
 
 def test_preview_token_signed_with_another_secret_is_invalid(client, clock, settings):

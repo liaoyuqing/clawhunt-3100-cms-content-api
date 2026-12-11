@@ -58,11 +58,9 @@ def read_preview_page(
 ) -> PreviewPageOut:
     settings = request.app.state.settings
     try:
-        claims = verify_preview_token(settings.site_preview_secret, token, now=clock())
+        claims = verify_preview_token(settings.site_preview_secret, token, now=clock(), page_id=page_id)
     except PreviewTokenError as exc:
         raise api_error(exc.status_code, exc.code, exc.message) from exc
-    if claims.page_id != page_id:
-        raise api_error(403, "PREVIEW_TOKEN_SCOPE", "预览令牌不能用于其他页面")
     page = session.execute(
         select(SitePage).where(SitePage.id == page_id, SitePage.deleted_at.is_(None))
     ).scalar_one_or_none()
