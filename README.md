@@ -29,7 +29,7 @@ app/
 migrations/             Alembic 迁移
 scripts/export_openapi.py  导出 OpenAPI 文档到 docs/api/openapi.json
 scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，15 项断言
-tests/                 pytest 套件（自建一次性 schema）
+tests/                 pytest 套件（自建一次性 schema；test_acceptance.py 为 4 条验收快速回归）
 ```
 
 ## 环境变量
@@ -130,7 +130,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 237 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 241 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
