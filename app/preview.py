@@ -36,27 +36,27 @@ class PreviewTokenError(Exception):
 
 
 def parse_ttl_seconds(raw: object) -> Decimal:
-  """ttl_seconds 转 Decimal 精确比较：< 1 或非数字是请求体校验错误（422），>= 1800 是业务规则拒绝（400）。"""
-  if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-    raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, "预览令牌有效期必须是数字（秒），可用小数")
-  ttl = Decimal(str(raw))
-  if not ttl.is_finite() or ttl < MIN_TTL:
-    raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒")
-  if ttl >= MAX_TTL:
-    raise PreviewTokenError(
-      "PREVIEW_TTL_TOO_LONG",
-      400,
-      f"预览令牌有效期必须严格小于 {MAX_TTL_SECONDS} 秒（30 分钟），{MAX_TTL_SECONDS} 秒本身按拒绝处理，请改用 {DEFAULT_TTL_SECONDS} 秒",
-    )
-  return ttl
+    """ttl_seconds 转 Decimal 精确比较：缺失/非数字/< 1 是请求体校验错误（422），>= 1800 是业务规则拒绝（400）。
+
+    用 Decimal(str(raw)) 而不是 float 比较，1799.99 这类小数秒不会被二进制浮点抬成 1800。
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, "预览令牌有效期必须是数字（秒），可用小数")
+    ttl = Decimal(str(raw))
+    if not ttl.is_finite() or ttl < MIN_TTL:
+        raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒")
+    if ttl >= MAX_TTL:
+        raise PreviewTokenError(
+            "PREVIEW_TTL_TOO_LONG",
+            400,
+            f"预览令牌有效期必须严格小于 {MAX_TTL_SECONDS} 秒（30 分钟），{MAX_TTL_SECONDS} 秒本身按拒绝处理，请改用 {DEFAULT_TTL_SECONDS} 秒",
+        )
+    return ttl
 
 
 @dataclass(frozen=True)
 class PreviewClaims:
     page_id: uuid.UUID
-    org_id: uuid.UUID
-    site_id: uuid.UUID
-
     version: int
     issued_at: datetime
     expires_at: datetime
@@ -78,20 +78,20 @@ def sign_preview_token(
   secret: str,
   *,
   page_id: uuid.UUID,
-  org_id: uuid.UUID,
-  site_id: uuid.UUID,
   version: int,
   issued_at: datetime,
   ttl_seconds: object = DEFAULT_TTL_SECONDS,
 ) -> tuple[str, datetime]:
-  """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。"""
+  """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。
+
+  载荷只含 v/pid/ver/iat/exp：不带 org_id/site_id，避免把租户与站点标识暴露给持 token 的浏览器；
+  需要 site_id 时由服务端从页面记录取（app/api/public.py:72）。
+  """
   ttl = parse_ttl_seconds(ttl_seconds)
   expires_at = issued_at + timedelta(seconds=float(ttl))
   payload = {
     "v": 1,
     "pid": str(page_id),
-    "oid": str(org_id),
-    "sid": str(site_id),
     "ver": int(version),
     # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1799，严格小于 1800 秒独占边界。
     # 若 exp 也向上取整，fractional ttl（如 1799.99）会被抬成 1800 秒窗口而遭自家校验端拒绝，
@@ -128,8 +128,6 @@ def verify_preview_token(
     payload = json.loads(_b64url_decode(parts[1]))
     claims = PreviewClaims(
       page_id=uuid.UUID(payload["pid"]),
-      org_id=uuid.UUID(payload["oid"]),
-      site_id=uuid.UUID(payload["sid"]),
       version=int(payload["ver"]),
       issued_at=datetime.fromtimestamp(int(payload["iat"]), tz=timezone.utc),
       expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc),

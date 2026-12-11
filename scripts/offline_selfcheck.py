@@ -43,7 +43,6 @@ from app.revalidate import RevalidateClient, page_public_path  # noqa: E402
 ZELF_CHECK_PHRASE = "offline-selfcheck-secret-0001"
 PAGE_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 ORG_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
-SITE_ID = uuid.UUID("33333333-3333-4333-8333-333333333333")
 ISSUED_AT = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 # 签发时刻带 900ms 小数：用于验证 exp 取整后 exp−iat 只会 ≥ 真实 ttl，不会被低估
 ISSUED_AT_FRACTIONAL = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
@@ -64,8 +63,6 @@ def sign(ttl=1799):
     return sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
-        org_id=ORG_ID,
-        site_id=SITE_ID,
         version=3,
         issued_at=ISSUED_AT,
         ttl_seconds=ttl,
@@ -119,7 +116,7 @@ def scope_mismatch():
 def too_long_forged():
     # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门。
     # 1800 秒是独占边界：exp-iat = 1800 必须被拒（严格小于 30 分钟）。
-    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+    payload = {"v": 1, "pid": str(PAGE_ID),
                "ver": 1, "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1800}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -137,7 +134,7 @@ def too_long_forged():
 
 def old_iat_still_valid():
     # 只由 exp 决定有效期：iat 落后 600 秒不拒，剩余寿命 = exp - now = 300 秒
-    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
+    payload = {"v": 1, "pid": str(PAGE_ID), "ver": 1,
                "iat": int(ISSUED_AT.timestamp()) - 600, "exp": int(ISSUED_AT.timestamp()) + 300}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -147,7 +144,7 @@ def old_iat_still_valid():
 
 def future_iat():
     # 第 4 道判定：iat 超前容差只有 5 秒；iat = now+6 立即拒，iat = now+5 在容差内放行。
-    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
+    payload = {"v": 1, "pid": str(PAGE_ID), "ver": 1,
                "iat": int(ISSUED_AT.timestamp()) + 6, "exp": int(ISSUED_AT.timestamp()) + 6 + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -169,8 +166,6 @@ def skew_within_tolerance():
     token, _ = sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
-        org_id=ORG_ID,
-        site_id=SITE_ID,
         version=1,
         issued_at=ISSUED_AT - timedelta(seconds=120),
         ttl_seconds=1799,
@@ -185,8 +180,6 @@ def exp_is_ceil():
     token, expires_at = sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
-        org_id=ORG_ID,
-        site_id=SITE_ID,
         version=3,
         issued_at=ISSUED_AT_FRACTIONAL,
         ttl_seconds=1799,
@@ -195,7 +188,7 @@ def exp_is_ceil():
     assert (verifier_claims.expires_at - verifier_claims.issued_at).total_seconds() == 1799
     assert verifier_claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
     issued_epoch = math.ceil(ISSUED_AT_FRACTIONAL.timestamp())
-    payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+    payload = {"v": 1, "pid": str(PAGE_ID),
                "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -215,8 +208,6 @@ def exp_is_ceil():
         sign_preview_token(
             ZELF_CHECK_PHRASE,
             page_id=PAGE_ID,
-            org_id=ORG_ID,
-            site_id=SITE_ID,
             version=3,
             issued_at=ISSUED_AT_FRACTIONAL,
             ttl_seconds=1800,

@@ -95,7 +95,7 @@ OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
 ```
 
-即 22 项自检全 PASS、退出码 0；两个离线测试文件共 74 条用例全绿、退出码 0。
+即 22 项自检全 PASS、退出码 0；两个离线测试文件共 75 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -123,7 +123,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 218 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 220 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
@@ -205,7 +205,10 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 ## 预览令牌
 
-格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
+格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，**只含 5 个字段**：
+`v`（协议版本）、`pid`（页面 id）、`ver`（签发时的 lock_version）、`iat`、`exp`——**不带 `org_id` / `site_id`**，
+令牌即使被浏览器或日志留存，也拿不到租户与站点标识；需要 `site_id` 时由服务端从页面记录取
+（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
 签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
 用 `Decimal(str(value))` 精确比较，实现是 `ttl >= 1800` 即拒绝——1800 秒本身（= 30 分钟整）也按拒绝处理，
 默认值取 1799 秒（严格小于 30 分钟的最大整秒值）；`1800`、`1800.5`、`1801` 全部落入拒绝分支。

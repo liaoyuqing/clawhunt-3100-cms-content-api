@@ -257,11 +257,23 @@ def test_preview_token_reads_its_own_page(client):
     assert preview.json()["page_id"] == page["id"]
 
 
+def test_preview_payload_hides_tenant_and_site_but_response_still_has_site(client):
+    """令牌不携带 org_id / site_id；预览响应里的 site_id 由服务端从页面记录取。"""
+    page = S.create_page(client)
+    token = _issue(client, page).json()["token"]
+    payload = json.loads(_b64url_decode(token.split(".")[1]))
+    assert set(payload) == {"v", "pid", "ver", "iat", "exp"}
+    assert "oid" not in payload and "sid" not in payload
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    assert preview.json()["site_id"] == str(S.SITE_ID)
+
+
 def test_payload_without_page_id_is_rejected(client, clock):
     """第 6 道：payload 缺 pid 不能被当成「任意页面可读」，一律 401。"""
     page = S.create_page(client)
     now = clock()
-    payload = {"v": 1, "oid": str(S.ORG_ID), "sid": str(S.SITE_ID), "ver": 1,
+    payload = {"v": 1, "ver": 1,
                "iat": int(now.timestamp()), "exp": int(now.timestamp()) + 600}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -307,8 +319,6 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
     token, _ = sign_preview_token(
         "another-secret-value-0002",
         page_id=page["id"],
-        org_id=S.ORG_ID,
-        site_id=S.SITE_ID,
         version=page["version"],
         issued_at=clock(),
         ttl_seconds=1799,
@@ -323,8 +333,6 @@ def _forge_token(page, issued_at, ttl_seconds):
     payload = {
         "v": 1,
         "pid": str(page["id"]),
-        "oid": str(S.ORG_ID),
-        "sid": str(S.SITE_ID),
         "ver": int(page["version"]),
         "iat": int(issued_at.timestamp()),
         "exp": int((issued_at + timedelta(seconds=ttl_seconds)).timestamp()),
@@ -365,8 +373,6 @@ def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, cloc
     token, _ = sign_preview_token(
         S.PREVIEW_SECRET,
         page_id=uuid.UUID(page["id"]),
-        org_id=S.ORG_ID,
-        site_id=S.SITE_ID,
         version=page["version"],
         issued_at=fractional,
         ttl_seconds=1799,
@@ -430,8 +436,6 @@ def test_preview_ttl_at_or_over_thirty_minutes_is_rejected_at_signing(ttl_second
     """签发端闸门：ttl >= 1800（含小数秒）一律 400 PREVIEW_TTL_TOO_LONG。"""
     kwargs = dict(
         page_id=uuid.uuid4(),
-        org_id=uuid.uuid4(),
-        site_id=uuid.uuid4(),
         version=1,
         issued_at=datetime(2026, 1, 1, 0, 0, 0, 500000, tzinfo=timezone.utc),
     )
@@ -448,8 +452,6 @@ def test_encoded_window_is_strictly_below_1800(ttl_seconds):
     token, _ = sign_preview_token(
         S.PREVIEW_SECRET,
         page_id=uuid.uuid4(),
-        org_id=uuid.uuid4(),
-        site_id=uuid.uuid4(),
         version=1,
         issued_at=issued_at,
         ttl_seconds=ttl_seconds,
@@ -465,10 +467,10 @@ def test_encoded_window_is_strictly_below_1800(ttl_seconds):
 def test_exp_window_equal_to_1800_is_rejected_even_if_signed_correctly():
     """哪怕用真实密钥签出，exp-iat = 1800 也一律 401 PREVIEW_TOKEN_TOO_LONG（独占边界）。"""
     issued_at = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-    page_id, org_id, site_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    page_id = uuid.uuid4()
 
     def forge(exp: int) -> str:
-        payload = {"v": 1, "pid": str(page_id), "oid": str(org_id), "sid": str(site_id),
+        payload = {"v": 1, "pid": str(page_id),
                    "ver": 1, "iat": int(issued_at.timestamp()), "exp": exp}
         body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
         signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))

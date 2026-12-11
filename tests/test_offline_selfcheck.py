@@ -28,8 +28,6 @@ from app.revalidate import RevalidateClient, page_public_path
 # 自检用的固定口令串，仅离线演示、不接任何服务
 ZELF_CHECK_PHRASE = "offline-selfcheck-secret-0001"
 PAGE_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
-ORG_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
-SITE_ID = uuid.UUID("33333333-3333-4333-8333-333333333333")
 ISSUED_AT = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 ISSUED_FRACTIONAL = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
 
@@ -38,8 +36,6 @@ def _sign(ttl: float = 1799, issued_at: datetime = ISSUED_AT):
     return sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
-        org_id=ORG_ID,
-        site_id=SITE_ID,
         version=3,
         issued_at=issued_at,
         ttl_seconds=ttl,
@@ -60,9 +56,17 @@ def _forge(payload: dict) -> str:
 def test_offline_sign_verify_roundtrip():
     token, expires_at = _sign(1799)
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert claims.page_id == PAGE_ID and claims.site_id == SITE_ID and claims.version == 3
+    assert claims.page_id == PAGE_ID and claims.version == 3
     assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
     assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+
+
+def test_offline_payload_has_no_tenant_or_site_identifier():
+    """多租户隔离：token 载荷只含 v/pid/ver/iat/exp，不暴露 org_id / site_id。"""
+    token, _ = _sign(1799)
+    payload = _decode_body(token)
+    assert set(payload) == {"v", "pid", "ver", "iat", "exp"}
+    assert "oid" not in payload and "sid" not in payload
 
 
 def test_offline_expired_token_is_rejected():
@@ -86,13 +90,11 @@ def test_offline_forged_at_or_over_thirty_minutes_is_rejected():
     """独占边界：exp-iat = 1800 与 1801 都必须 401 TOO_LONG，1799 才放行。"""
     epoch = int(ISSUED_AT.timestamp())
     for window in (1800, 1801):
-        token = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                        "ver": 1, "iat": epoch, "exp": epoch + window})
+        token = _forge({"v": 1, "pid": str(PAGE_ID),                         "ver": 1, "iat": epoch, "exp": epoch + window})
         with pytest.raises(PreviewTokenError) as excinfo:
             verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
         assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
-    ok = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                 "ver": 1, "iat": epoch, "exp": epoch + 1799})
+    ok = _forge({"v": 1, "pid": str(PAGE_ID),                  "ver": 1, "iat": epoch, "exp": epoch + 1799})
     assert verify_preview_token(ZELF_CHECK_PHRASE, ok, now=ISSUED_AT).version == 1
 
 
@@ -248,8 +250,6 @@ def test_offline_old_iat_is_still_valid():
     payload = {
         "v": 1,
         "pid": str(PAGE_ID),
-        "oid": str(ORG_ID),
-        "sid": str(SITE_ID),
         "ver": 1,
         "iat": int(now.timestamp()) - 600,
         "exp": int(now.timestamp()) + 300,
@@ -274,7 +274,7 @@ def test_offline_token_scope_is_bound_to_page():
 def test_offline_future_iat_is_rejected():
     """第 4 道判定（离线）：超前容差 5 秒；now+6 即 401 NOT_YET_VALID，now+5 放行。"""
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    base = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1}
+    base = {"v": 1, "pid": str(PAGE_ID), "ver": 1}
     token = _forge({**base, "iat": int(now.timestamp()) + 6, "exp": int(now.timestamp()) + 6 + 1799})
     with pytest.raises(PreviewTokenError) as excinfo:
         verify_preview_token(ZELF_CHECK_PHRASE, token, now=now)
