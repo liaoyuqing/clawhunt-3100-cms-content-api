@@ -29,7 +29,6 @@
             "type": "string"
           },
           "payload": {
-            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -924,9 +923,9 @@
         "additionalProperties": false,
         "properties": {
           "ttl_seconds": {
-            "default": 1800,
-            "description": "实现为 ttl > 1800 才拒绝（AC3 原文：签发超过 30 分钟的预览令牌被拒绝）：1800 秒恰好等于 30 分钟、不算超过，故允许，也是默认值；1801 秒起返回 400 PREVIEW_TTL_TOO_LONG（业务规则拒绝，附 max_seconds），低于 1 秒或不是数字返回 422 PREVIEW_TTL_INVALID（请求体字段校验），区间内允许小数秒",
-            "maximum": 1800.0,
+            "default": 1799,
+            "description": "实现为严格小于 1800 秒才放行（AC3：超过 30 分钟的预览令牌被拒绝）：1800 秒本身按拒绝处理，默认取 1799 秒；ttl_seconds >= 1800 返回 400 PREVIEW_TTL_TOO_LONG（业务规则拒绝，附 max_seconds），低于 1 秒或不是数字返回 422 PREVIEW_TTL_INVALID（请求体字段校验），(0, 1800) 区间内允许小数秒",
+            "exclusiveMaximum": 1800.0,
             "minimum": 1.0,
             "title": "预览令牌有效期（秒）",
             "type": "number"
@@ -1159,7 +1158,6 @@
             "type": "string"
           },
           "payload": {
-            "additionalProperties": true,
             "title": "Payload",
             "type": "object"
           },
@@ -1205,13 +1203,6 @@
       },
       "ValidationError": {
         "properties": {
-          "ctx": {
-            "title": "Context",
-            "type": "object"
-          },
-          "input": {
-            "title": "Input"
-          },
           "loc": {
             "items": {
               "anyOf": [

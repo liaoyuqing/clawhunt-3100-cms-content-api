@@ -38,7 +38,7 @@ tests/                 pytest 套件（自建一次性 schema）
 | `DATABASE_URL` | 是 | PostgreSQL 16 连接串，Alembic 与应用都只从这里读取 |
 | `DB_SCHEMA` | 否 | 建表所在 schema；为空时用连接的默认 search_path |
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥 |
-| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1800（恰好 30 分钟）；实现为 `ttl > 1800` 才拒绝 |
+| `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799（严格小于 30 分钟）；实现为 `ttl >= 1800` 即拒绝，1800 秒本身也拒绝 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -87,15 +87,15 @@ python -m pytest tests/test_policy_offline.py tests/test_offline_selfcheck.py -q
 预期输出（实测）：
 
 ```text
-[PASS] preview token sign -> verify roundtrip (exp-iat=1800)
+[PASS] preview token sign -> verify roundtrip (exp-iat=1799)
 ...
-[PASS] workflow policy: preview window 1..1800s accepted, beyond rejected
+[PASS] workflow policy: preview window 1..1799s accepted, 1800s rejected
 [offline-selfcheck] PASS 22 checks
 OFFLINE_SELFCHECK_EXIT=0
 ...............................................................          [100%]
 ```
 
-即 22 项自检全 PASS、退出码 0；两个离线测试文件共 64 条用例全绿、退出码 0。
+即 22 项自检全 PASS、退出码 0；两个离线测试文件共 74 条用例全绿、退出码 0。
 只覆盖**判定逻辑**，端到端（真表、真事务、真 HTTP）仍要跑第 4–5 步的真库用例。
 
 ## 复现步骤（从零到全绿，每步含预期输出）
@@ -123,7 +123,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 205 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 218 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
@@ -206,20 +206,22 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON（页面、组织、站点、版本、签发与过期时间），
-签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是 **[1, 1800] 秒（允许小数秒）**：
-用 `Decimal(str(value))` 精确比较，实现是 `ttl > 1800` 才拒绝——AC3 原文是「签发超过 30 分钟的预览令牌被拒绝」，
-1800 秒恰好等于 30 分钟、不算超过，故允许，默认值也取 1800；`1801` 才落入拒绝分支。
+签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
+用 `Decimal(str(value))` 精确比较，实现是 `ttl >= 1800` 即拒绝——1800 秒本身（= 30 分钟整）也按拒绝处理，
+默认值取 1799 秒（严格小于 30 分钟的最大整秒值）；`1800`、`1800.5`、`1801` 全部落入拒绝分支。
 
 | `ttl_seconds` | 结果 |
 | --- | --- |
 | 0.5 / 0 / 负数 / 非数字（字符串、布尔、null） | `422 PREVIEW_TTL_INVALID` |
-| 1 / 1799.9 / 1800 | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
-| 1800.5 / 1801 / 3600 | `400 PREVIEW_TTL_TOO_LONG`，不返回令牌，响应体带 `max_seconds: 1800` |
+| 1 / 900 / 1799 / 1799.5 / 1799.99 | `200`，签发成功，`expires_at - issued_at` 等于请求值 |
+| 1800（30 分钟整）/ 1800.5 / 1801 / 3600 | `400 PREVIEW_TTL_TOO_LONG`，不返回令牌，响应体带 `max_seconds: 1800` |
 
-- 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1800）；OpenAPI 里该字段声明了
-  `minimum: 1`、`maximum: 1800`、`type: number`。
-- 业务理由：预览给未登录的评审/运营看未发布草稿，够一轮评审即可，所以默认 30 分钟整并在到期即失效；
+- 请求体可带 `ttl_seconds`（数字），缺省取 `PREVIEW_TTL_SECONDS`（默认 1799）；OpenAPI 里该字段声明了
+  `minimum: 1`、`exclusiveMaximum: 1800`、`type: number`。
+- 业务理由：预览给未登录的评审/运营看未发布草稿，够一轮评审即可，所以默认 1799 秒并在到期即失效；
   下界 1 秒与小数秒用于短时演示和「立即过期」的联调场景（例如验证 401 `PREVIEW_TOKEN_EXPIRED` 分支）。
+- 编码窗口同样严格小于 1800 秒：`iat` 向上取整、`exp = iat + floor(ttl)`，窗口 = floor(ttl) <= 1799；
+  这样 `ttl=1799.99` 这类小数请求不会因取整被抬成 1800 秒窗口而遭自家校验端拒绝。
 - 过期：`401 PREVIEW_TOKEN_EXPIRED`
 - 格式或签名不对：`401 PREVIEW_TOKEN_INVALID`
 - 令牌与页面不匹配：`401 PREVIEW_TOKEN_SCOPE_MISMATCH`
@@ -228,24 +230,24 @@ draft/published --archive--> archived   （published 归档时一并下线）
   | 顺序 | 判据 | 不满足时 |
   | --- | --- | --- |
   | 1 | `exp > iat` | `401 PREVIEW_TOKEN_INVALID` |
-  | 2 | `exp - iat <= 1800s` | `401 PREVIEW_TOKEN_TOO_LONG` |
-  | 3 | `iat <= now + 60s`（只容忍签发时刻超前，`CLOCK_SKEW_SECONDS`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
+  | 2 | `exp - iat < 1800s`（1800 秒整也拒绝） | `401 PREVIEW_TOKEN_TOO_LONG` |
+  | 3 | `iat <= now + 5s`（只容忍签发时刻超前，`CLOCK_SKEW_SECONDS = 5`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
   | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
   | 5 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
 
   有效期只由 `exp = iat + ttl` 决定：**不设「iat 落后即拒」**，`iat` 早只意味着剩余寿命变短
-  （iat = now − 900s、ttl = 1800 → 仍有效，只剩 900s），避免误伤真实但未过期的令牌；只有 `iat` 超前 60s 以上才判尚未生效。
+  （iat = now − 900s、ttl = 1799 → 仍有效，只剩 899s），避免误伤真实但未过期的令牌；只有 `iat` 超前 5s 以上才判尚未生效。
   第 3 道必须排在过期判定之前：`iat` 落在未来的令牌若先比 `exp`，会被误报成「已过期」而不是「尚未生效」。
   第 5 道在时间闸门之后执行：`verify_preview_token(..., page_id=<请求页面>)` 直接比对 claims 的 `pid`，
   公开预览路由 `GET /api/site-preview/{page_id}` 把路径参数传进来，跨页请求在取任何内容之前就被 401 拒绝；
   不传 `page_id` 的调用方只做签名与时间校验，路由层不会漏传。
   第 2、3 道都不看签发接口的 `ttl_seconds`，任何构建签出的令牌都过同一套闸门。用例：
-  `test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification`（手工签名 1801 / 3600 / 86400 均 401）、
-  `test_token_signed_outside_api_at_thirty_minutes_is_accepted`（恰好 1800 仍 200）、
-  `test_token_with_old_iat_but_unexpired_is_accepted`（iat = now − 900s、exp = now + 900s → 200 且剩余 900s）、
-  `test_token_with_future_iat_is_rejected`（iat = now + 3600s → `NOT_YET_VALID`）、
+  `test_token_signed_outside_api_at_or_over_thirty_minutes_is_rejected_at_verification`（手工签名 1800 / 1801 / 3600 / 86400 均 401）、
+  `test_token_signed_outside_api_at_1799_seconds_is_accepted`（1799 秒 → 200）、
+  `test_token_with_old_iat_but_unexpired_is_accepted`（iat = now − 900s、exp = now + 899s → 200 且剩余 899s）、
+  `test_token_with_future_iat_is_rejected`（iat = now + 6s → `NOT_YET_VALID`；now + 5s 在容差内放行）、
   `test_token_exactly_at_expiry_is_rejected`（now == exp → `EXPIRED`）、
-  `test_token_within_skew_is_accepted`（iat = now − 120s、exp = now + 1680s → 200）。
+  `test_token_within_skew_is_accepted`（iat = now − 120s、exp = now + 1679s → 200）。
 
 ## 发布后重新生成
 
@@ -264,7 +266,10 @@ draft/published --archive--> archived   （published 归档时一并下线）
   `ok=False, error="redirect rejected"` 并保留响应码。
 - **防重放**：请求头带 `X-Revalidate-Timestamp`（UTC 秒）与 `X-Revalidate-Nonce`（uuid4 hex），
   签名原文为 `f"{timestamp}.{nonce}." + body`，再取 `sha256=` + HMAC-SHA256 十六进制摘要放进
-  `X-Revalidate-Signature`；接收端须按同一原文验签并自行拒绝过期时间戳与用过的 nonce。
+  `X-Revalidate-Signature`；接收端 `app/replay.py` 给出可直接挂载的实现：时间戳必须落在
+  `[now − 300, now + 5]`（超前容差 5 秒），验签通过后用 `NonceStore.consume` **一次性消费** nonce，
+  300 秒内同 nonce 第二次到达返回 `409 REVALIDATE_NONCE_REPLAYED` 并记日志；生产可把 `NonceStore`
+  换成 Redis `SET key NX EX 300` 实现同一接口。
 
 投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数）。webhook 失败不回滚发布，
 接口仍返回 200 并在 `revalidate.status` 标为 `failed`，可用 `POST /api/site-admin/pages/{page_id}/revalidate` 重试。
@@ -325,8 +330,8 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `UNAUTHENTICATED` | 缺少或无法识别的 `X-Staff-Token` |
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
-| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何冷却期超过 30 分钟的令牌 |
-| 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 60 秒以上（时钟偏差容差外） |
+| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat >= 1800s`：校验端拒绝任何有效期达到 30 分钟的令牌（1800 秒整也拒） |
+| 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 5 秒以上（时钟偏差容差外） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |
@@ -338,7 +343,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |
 | 422 | `REJECT_REASON_REQUIRED` | reject 未提供理由 |
 | 422 | `PREVIEW_TTL_INVALID` | `ttl_seconds` 小于 1 秒或不是数字（允许小数秒） |
-| 400 | `PREVIEW_TTL_TOO_LONG` | 签发端业务规则拒绝：`ttl_seconds` 严格大于 1800 秒（1800 等于 30 分钟不算超过，1801 起拒绝），附 `max_seconds=1800`；这是业务规则而非语法错误，422 留给 schema 校验 |
+| 400 | `PREVIEW_TTL_TOO_LONG` | 签发端业务规则拒绝：`ttl_seconds >= 1800`（1800 秒本身也拒绝，1799 是最大允许值），附 `max_seconds=1800`；这是业务规则而非语法错误，422 留给 schema 校验 |
 
 ## 测试
 
@@ -354,7 +359,8 @@ python -m pytest -q
 套件在 `TEST_DATABASE_URL` 指向的实例上新建一次性 schema（`cms_ci_<8hex>`）、跑迁移、用例结束后经守卫执行单条
 `DROP SCHEMA ... CASCADE`，不会碰默认 schema 的任何表。**绝不在生产 DSN 上跑**：必须显式设置 `TEST_DATABASE_URL`，
 且清理目标必须匹配 `^cms_ci_[0-9a-f]{8}$`，否则 `tests/test_policy_offline.py::test_cleanup_guard_*` 与运行时守卫都会拒绝。
-覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试。
+覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试；其中预览令牌的有效期边界（1799 放行 / 1800 拒绝）
+与 5 秒超前容差、revalidate 的 nonce 一次性消费与 5 秒时间戳容差均有独立用例。
 
 与 version / revision 语义直接相关的用例：
 

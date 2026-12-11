@@ -36,7 +36,7 @@ def test_preview_token_returns_read_only_view_of_draft(client):
     assert issued.status_code == 200
     body = issued.json()
     assert body["expires_at"] > body["issued_at"]
-    assert body["ttl_seconds"] == 1800
+    assert body["ttl_seconds"] == 1799
     preview = client.get(f"/api/site-preview/{page['id']}?token={body['token']}")
     assert preview.status_code == 200
     draft = preview.json()
@@ -45,32 +45,26 @@ def test_preview_token_returns_read_only_view_of_draft(client):
     assert client.get(f"/api/site-pages/{S.SITE_ID}/membership").status_code == 404
 
 
-def test_preview_token_longer_than_thirty_minutes_is_rejected(client):
+def test_preview_token_at_or_over_thirty_minutes_is_rejected(client):
+    """严格小于 30 分钟：1800 秒本身按拒绝处理，1801 秒起同理，一个令牌都不签。"""
     page = S.create_page(client)
-    for requested in (1801, 3600, 86400):
+    for requested in (1800, 1801, 3600, 86400):
         rejected = client.post(
             f"/api/site-admin/pages/{page['id']}/preview-token",
             json={"ttl_seconds": requested},
             headers=S.auth(S.ADMIN),
         )
-        assert rejected.status_code == 400
+        assert rejected.status_code == 400, rejected.text
         detail = rejected.json()["detail"]
         assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
         assert detail["max_seconds"] == 1800
         assert detail["requested_ttl_seconds"] == requested
-
-    capped = client.post(
-        f"/api/site-admin/pages/{page['id']}/preview-token",
-        json={"ttl_seconds": 1800},
-        headers=S.auth(S.ADMIN),
-    )
-    assert capped.status_code == 200
-    assert capped.json()["ttl_seconds"] == 1800
+        assert "token" not in rejected.text
 
 
-@pytest.mark.parametrize("ttl", [1799, 1800])
-def test_preview_token_ttl_inside_closed_interval_is_accepted(client, ttl):
-    """允许区间 [1, 1800] 含端点：1799 秒与 1800 秒（30 分钟整）都应签发成功。"""
+@pytest.mark.parametrize("ttl", [1, 900, 1799])
+def test_preview_token_ttl_below_the_exclusive_bound_is_accepted(client, ttl):
+    """边界内 [1, 1800) 的整秒值都签发成功：最大允许值是 1799 秒。"""
     page = S.create_page(client)
     issued = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
@@ -84,8 +78,8 @@ def test_preview_token_ttl_inside_closed_interval_is_accepted(client, ttl):
     assert client.get(f"/api/site-preview/{page['id']}?token={body['token']}").status_code == 200
 
 
-def test_preview_token_default_ttl_is_thirty_minutes(client):
-    """不传 ttl_seconds 时默认 1800 秒（30 分钟整），签发后的 exp - iat 恰好 1800 秒。"""
+def test_preview_token_default_ttl_is_1799_seconds(client):
+    """不传 ttl_seconds 时默认 1799 秒：严格小于 30 分钟的最大整秒值。"""
     page = S.create_page(client)
     issued = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
@@ -94,39 +88,41 @@ def test_preview_token_default_ttl_is_thirty_minutes(client):
     )
     assert issued.status_code == 200
     body = issued.json()
-    assert body["ttl_seconds"] == 1800
+    assert body["ttl_seconds"] == 1799
     issued_at = datetime.fromisoformat(body["issued_at"])
     expires_at = datetime.fromisoformat(body["expires_at"])
-    assert (expires_at - issued_at).total_seconds() == 1800
+    assert (expires_at - issued_at).total_seconds() == 1799
 
 
-def test_preview_token_ttl_1800_exp_minus_iat_is_exactly_1800(client):
-    """显式请求 1800 秒：exp - iat 必须恰好 1800 秒，作为「30 分钟硬结论」的直接断言。"""
+def test_preview_token_ttl_1799_exp_minus_iat_is_exactly_1799(client):
+    """显式请求 1799 秒：响应 exp - iat 恰好 1799 秒，令牌编码窗口同为 1799 秒。"""
     page = S.create_page(client)
     issued = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
-        json={"ttl_seconds": 1800},
+        json={"ttl_seconds": 1799},
         headers=S.auth(S.ADMIN),
     )
     assert issued.status_code == 200
     body = issued.json()
     issued_at = datetime.fromisoformat(body["issued_at"])
     expires_at = datetime.fromisoformat(body["expires_at"])
-    assert (expires_at - issued_at).total_seconds() == 1800
+    assert (expires_at - issued_at).total_seconds() == 1799
+    payload = json.loads(_b64url_decode(body["token"].split(".")[1]))
+    assert payload["exp"] - payload["iat"] == 1799
 
 
-def test_preview_token_ttl_just_over_thirty_minutes_is_rejected(client):
-    """1801 秒（超过 30 分钟 1 秒）必须拒绝，与 1800 秒形成边界对照。"""
+def test_preview_token_ttl_1800_is_rejected_as_boundary(client):
+    """AC3 的硬边界：1800 秒 = 30 分钟整，按「严格小于」口径拒绝（不是 > 才拒）。"""
     page = S.create_page(client)
     rejected = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
-        json={"ttl_seconds": 1801},
+        json={"ttl_seconds": 1800},
         headers=S.auth(S.ADMIN),
     )
     assert rejected.status_code == 400
     detail = rejected.json()["detail"]
     assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
-    assert detail["requested_ttl_seconds"] == 1801
+    assert detail["requested_ttl_seconds"] == 1800
     assert detail["max_seconds"] == 1800
 
 
@@ -146,35 +142,35 @@ def test_preview_ttl_below_one_rejected(client, ttl):
     assert detail["max_ttl_seconds"] == 1800
 
 
-def test_preview_ttl_1800_accepted_1800_5_rejected(client):
-    """30 分钟整（1800）等于不是超过，必须签发；1800.5 超过 30 分钟，必须 400 TOO_LONG。"""
+def test_preview_ttl_1799_accepted_1800_rejected(client):
+    """严格边界对照：1799 秒签发成功，1800 秒（30 分钟整）必须 400 TOO_LONG。"""
     page = S.create_page(client)
     accepted = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
-        json={"ttl_seconds": 1800},
+        json={"ttl_seconds": 1799},
         headers=S.auth(S.ADMIN),
     )
     assert accepted.status_code == 200
     body = accepted.json()
-    assert body["ttl_seconds"] == 1800
-    assert (datetime.fromisoformat(body["expires_at"]) - datetime.fromisoformat(body["issued_at"])).total_seconds() == 1800
+    assert body["ttl_seconds"] == 1799
+    assert (datetime.fromisoformat(body["expires_at"]) - datetime.fromisoformat(body["issued_at"])).total_seconds() == 1799
 
     rejected = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
-        json={"ttl_seconds": 1800.5},
+        json={"ttl_seconds": 1800},
         headers=S.auth(S.ADMIN),
     )
     assert rejected.status_code == 400
     detail = rejected.json()["detail"]
     assert detail["code"] == "PREVIEW_TTL_TOO_LONG"
-    assert detail["requested_ttl_seconds"] == 1800.5
+    assert detail["requested_ttl_seconds"] == 1800
     assert detail["max_seconds"] == 1800
     assert "token" not in rejected.text
 
 
-@pytest.mark.parametrize("ttl,expected", [(1, 1), (1799.9, 1799.9), (1800, 1800)])
+@pytest.mark.parametrize("ttl,expected", [(1, 1), (1799.5, 1799.5), (1799.99, 1799.99)])
 def test_preview_ttl_accepts_fractional_seconds(client, ttl, expected):
-    """[1, 1800] 闭区间内的小数秒一律签发，exp - iat 等于请求的 ttl。"""
+    """(0, 1800) 内的小数秒一律签发，响应 exp - iat 等于请求的 ttl。"""
     page = S.create_page(client)
     issued = client.post(
         f"/api/site-admin/pages/{page['id']}/preview-token",
@@ -215,10 +211,9 @@ def test_preview_token_lets_reviewers_inspect_in_review_page(client):
 
 
 def test_preview_token_expires_after_thirty_minutes(client, clock):
-    """AC3：签发 30 分钟以上的令牌不可用。"""
+    """AC3：默认令牌 1799 秒，推进 31 分钟必然过期。"""
     page = S.create_page(client)
     issued = _issue(client, page).json()
-    # 签发时 iat/exp 都 ceil，令牌真正失效点最多比请求时刻晚 1 秒；推进 31 分钟仍必然过期。
     clock.advance(minutes=31)
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
     assert preview.status_code == 401
@@ -228,7 +223,7 @@ def test_preview_token_expires_after_thirty_minutes(client, clock):
 def test_preview_token_valid_before_expiry(client, clock):
     page = S.create_page(client)
     issued = _issue(client, page).json()
-    # 推进 290 秒：仍在 1800 秒有效期内，iat 落后只是剩余寿命变短，不影响放行。
+    # 推进 290 秒：仍在 1799 秒窗口内，iat 落后只是剩余寿命变短，不影响放行。
     clock.advance(minutes=4, seconds=50)
     preview = client.get(f"/api/site-preview/{page['id']}?token={issued['token']}")
     assert preview.status_code == 200
@@ -316,7 +311,7 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
         site_id=S.SITE_ID,
         version=page["version"],
         issued_at=clock(),
-        ttl_seconds=1800,
+        ttl_seconds=1799,
     )
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 401
@@ -325,8 +320,6 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
 
 def _forge_token(page, issued_at, ttl_seconds):
     """不经签发接口，直接用真实密钥按协议手工拼一个令牌（模拟旧构建或其它路径签出）。"""
-    import json
-
     payload = {
         "v": 1,
         "pid": str(page["id"]),
@@ -341,11 +334,11 @@ def _forge_token(page, issued_at, ttl_seconds):
     return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
 
 
-@pytest.mark.parametrize("ttl_seconds", [1801, 3600, 86400])
-def test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verification(
+@pytest.mark.parametrize("ttl_seconds", [1800, 1801, 3600, 86400])
+def test_token_signed_outside_api_at_or_over_thirty_minutes_is_rejected_at_verification(
     client, clock, ttl_seconds
 ):
-    """AC3 第二层：校验端对任何 exp-iat > 1800 的令牌一律 401，与签发入口无关。"""
+    """AC3 第二层：校验端对任何 exp-iat >= 1800 的令牌一律 401，与签发入口无关。"""
     page = S.create_page(client)
     page = S.put_blocks(client, page, [S.hero_block("草稿首屏")]).json()
     token = _forge_token(page, clock(), ttl_seconds)
@@ -354,9 +347,18 @@ def test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verificatio
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_TOO_LONG"
 
 
-def test_fractional_issued_at_with_thirty_minutes_passes_its_own_gate(client, clock):
-    """回归锁：签发时刻带小数秒、ttl 正好 1800 秒时，编码窗口仍是 1800（iat 与 exp 同时 ceil），
-    签名令牌必须被自己的校验端放行，不能被判成「超过 30 分钟」。"""
+def test_token_signed_outside_api_at_1799_seconds_is_accepted(client, clock):
+    """边界不误伤：exp-iat = 1799 的令牌仍可预览。"""
+    page = S.create_page(client)
+    token = _forge_token(page, clock(), 1799)
+    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
+    assert preview.status_code == 200
+    assert preview.json()["page_id"] == page["id"]
+
+
+def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, clock):
+    """回归锁：签发时刻带小数秒、ttl=1799 时，编码窗口仍是 1799（严格小于 1800），
+    令牌必须被自己的校验端放行。"""
     page = S.create_page(client)
     truth = clock()
     fractional = truth.replace(microsecond=500_000)
@@ -367,71 +369,65 @@ def test_fractional_issued_at_with_thirty_minutes_passes_its_own_gate(client, cl
         site_id=S.SITE_ID,
         version=page["version"],
         issued_at=fractional,
-        ttl_seconds=1800,
+        ttl_seconds=1799,
     )
     payload = json.loads(_b64url_decode(token.split(".")[1]))
-    assert payload["exp"] - payload["iat"] == 1800
+    assert payload["exp"] - payload["iat"] == 1799
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=truth)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
-    preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
-    assert preview.status_code == 200
-    assert preview.json()["page_id"] == page["id"]
-
-
-def test_token_signed_outside_api_at_thirty_minutes_is_accepted(client, clock):
-    """边界不误伤：exp-iat 恰好 1800 的令牌仍可预览。"""
-    page = S.create_page(client)
-    token = _forge_token(page, clock(), 1800)
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
 
 def test_token_with_old_iat_but_unexpired_is_accepted(client, clock):
-    """有效期只由 exp 决定：iat 落后 900 秒不构成拒绝，剩余寿命 900 秒仍可预览。"""
+    """有效期只由 exp 决定：iat 落后 900 秒不构成拒绝，剩余寿命 899 秒仍可预览。"""
     page = S.create_page(client)
     now = clock()
-    token = _forge_token(page, now - timedelta(seconds=900), 1800)
+    token = _forge_token(page, now - timedelta(seconds=900), 1799)
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=now)
-    assert claims.expires_at - now == timedelta(seconds=900)
+    assert claims.expires_at - now == timedelta(seconds=899)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
 
 def test_token_with_future_iat_is_rejected(client, clock):
-    """第 3 道判定：iat 晚于校验方 60 秒以上即拒绝（令牌还没到生效时刻）。"""
+    """第 3 道判定：iat 超前容差只有 5 秒；now+6 拒绝，now+5 放行。"""
     page = S.create_page(client)
     now = clock()
-    token = _forge_token(page, now + timedelta(seconds=3600), 1800)
+    token = _forge_token(page, now + timedelta(seconds=6), 1799)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 401
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_NOT_YET_VALID"
+    inside = _forge_token(page, now + timedelta(seconds=5), 1799)
+    claims = verify_preview_token(S.PREVIEW_SECRET, inside, now=now)
+    assert claims.issued_at - now == timedelta(seconds=5)
 
 
 def test_token_exactly_at_expiry_is_rejected(client, clock):
     """第 4 道判定边界：now == exp 即过期（区间是左闭右开）。"""
     page = S.create_page(client)
     now = clock()
-    token = _forge_token(page, now, 1800)
+    token = _forge_token(page, now, 1799)
     with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(S.PREVIEW_SECRET, token, now=now + timedelta(seconds=1800))
+        verify_preview_token(S.PREVIEW_SECRET, token, now=now + timedelta(seconds=1799))
     assert excinfo.value.code == "PREVIEW_TOKEN_EXPIRED"
 
 
 def test_token_within_skew_is_accepted(client, clock):
-    """落后时钟不误伤：iat 比 now 早 120 秒（超过 60 秒容差也放行），有效期未到即可用。"""
+    """落后时钟不误伤：iat 比 now 早 120 秒也放行，有效期未到即可用。"""
     page = S.create_page(client)
     now = clock()
-    token = _forge_token(page, now - timedelta(seconds=120), 1800)
+    token = _forge_token(page, now - timedelta(seconds=120), 1799)
     preview = client.get(f"/api/site-preview/{page['id']}?token={token}")
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
 
 
-@pytest.mark.parametrize("ttl_seconds", [1800.9, 1801, 3600])
-def test_preview_ttl_over_thirty_minutes_is_rejected_at_signing(ttl_seconds):
-    """签发端闸门：ttl > 1800（含小数秒）一律 400 PREVIEW_TTL_TOO_LONG，改 iat 取整也不能签出超窗令牌。"""
+@pytest.mark.parametrize("ttl_seconds", [1800, 1800.5, 1800.9, 1801, 3600])
+def test_preview_ttl_at_or_over_thirty_minutes_is_rejected_at_signing(ttl_seconds):
+    """签发端闸门：ttl >= 1800（含小数秒）一律 400 PREVIEW_TTL_TOO_LONG。"""
     kwargs = dict(
         page_id=uuid.uuid4(),
         org_id=uuid.uuid4(),
@@ -444,10 +440,10 @@ def test_preview_ttl_over_thirty_minutes_is_rejected_at_signing(ttl_seconds):
     assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
 
 
-@pytest.mark.parametrize("ttl_seconds", [1800, 1799.99, 1800.0])
-def test_iat_and_exp_are_both_ceil_so_window_never_exceeds_ttl(ttl_seconds):
-    """iat 与 exp 同时向上取整：整数 ttl 满足 ceil(x+n)−ceil(x)=n，窗口恰好等于 ttl；
-    小数 ttl 的窗口 ≤ ceil(ttl) ≤ 1800，只会提前失效、不会凭空多出 1 秒。"""
+@pytest.mark.parametrize("ttl_seconds", [1799, 1799.5, 1799.99])
+def test_encoded_window_is_strictly_below_1800(ttl_seconds):
+    """iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1799，永不等于 1800；
+    这样 fractional ttl 也不会被自家校验端判成超窗。"""
     issued_at = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
     token, _ = sign_preview_token(
         S.PREVIEW_SECRET,
@@ -460,54 +456,31 @@ def test_iat_and_exp_are_both_ceil_so_window_never_exceeds_ttl(ttl_seconds):
     )
     payload = json.loads(_b64url_decode(token.split(".")[1]))
     assert payload["iat"] == math.ceil(issued_at.timestamp())
-    assert payload["exp"] - payload["iat"] == math.ceil(ttl_seconds)
-    assert payload["exp"] - payload["iat"] <= 1800
+    assert payload["exp"] - payload["iat"] == math.floor(ttl_seconds)
+    assert payload["exp"] - payload["iat"] < 1800
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=issued_at)
-    assert (claims.expires_at - claims.issued_at).total_seconds() <= 1800
+    assert (claims.expires_at - claims.issued_at).total_seconds() < 1800
 
 
-def test_exp_is_ceil_so_fractional_ttl_cannot_evade_gate():
-    """exp 向上取整：即使签发时刻带 900ms 小数、ttl=1800.9，exp−iat 也不会被截断成 1800 蒙混过关。"""
-    issued_at = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
+def test_exp_window_equal_to_1800_is_rejected_even_if_signed_correctly():
+    """哪怕用真实密钥签出，exp-iat = 1800 也一律 401 PREVIEW_TOKEN_TOO_LONG（独占边界）。"""
+    issued_at = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     page_id, org_id, site_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
 
     def forge(exp: int) -> str:
-        payload = {
-            "v": 1,
-            "pid": str(page_id),
-            "oid": str(org_id),
-            "sid": str(site_id),
-            "ver": 1,
-            "iat": int(issued_at.timestamp()),
-            "exp": exp,
-        }
+        payload = {"v": 1, "pid": str(page_id), "oid": str(org_id), "sid": str(site_id),
+                   "ver": 1, "iat": int(issued_at.timestamp()), "exp": exp}
         body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
         signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
         return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
 
     issued_epoch = int(issued_at.timestamp())
-    # 真实到期时刻 = issued + 1800.9；旧实现 int() 截断成 issued_epoch + 1800，与 30 分钟整同值 → 逃过闸门
-    real_exp = issued_epoch + 1800.9
-    assert int(real_exp) == issued_epoch + 1800 and math.ceil(real_exp) == issued_epoch + 1801
-    # 截断式令牌（exp=issued_epoch+1800）时长恰为 1800，闸门放行——正是评审指出的逃逸口
-    ok_claims = verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1800), now=issued_at)
-    assert (ok_claims.expires_at - ok_claims.issued_at).total_seconds() == 1800
-    # 向上取整后的令牌（exp=issued_epoch+1801）时长 1801 > 1800，被 401 拦下
+    claims = verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1799), now=issued_at)
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
     with pytest.raises(PreviewTokenError) as too_long:
-        verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1801), now=issued_at)
+        verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1800), now=issued_at)
     assert too_long.value.code == "PREVIEW_TOKEN_TOO_LONG"
     assert too_long.value.status_code == 401
-    with pytest.raises(PreviewTokenError) as signer:
-        sign_preview_token(
-            S.PREVIEW_SECRET,
-            page_id=page_id,
-            org_id=org_id,
-            site_id=site_id,
-            version=1,
-            issued_at=issued_at,
-            ttl_seconds=1800.9,
-        )
-    assert signer.value.code == "PREVIEW_TTL_TOO_LONG"
 
 
 def test_preview_token_requires_permission(client):
@@ -524,6 +497,8 @@ def test_preview_endpoint_requires_token(client):
 def test_preview_token_issued_for_other_org_page_is_404(client):
     page = S.create_page(client)
     assert _issue(client, page, token=S.OTHER_ORG_ADMIN).status_code == 404
+
+
 def test_preview_response_does_not_expose_version(client):
     """预览页在未登录侧渲染：响应体不得出现内部乐观锁 version。"""
     page = S.create_page(client)
@@ -538,6 +513,5 @@ def test_preview_response_does_not_expose_version(client):
     assert body["blocks"][0]["payload"]["heading"] == "草稿首屏"
     schema = client.get("/openapi.json").json()["components"]["schemas"]["PreviewPageOut"]
     assert "version" not in schema["properties"]
-    # 员工侧详情仍保留 version（内部乐观锁照常使用）
     detail = client.get(f"/api/site-admin/pages/{page['id']}", headers=S.auth()).json()
     assert detail["version"] == page["version"]

@@ -2,7 +2,8 @@
 
 用法：python scripts/offline_selfcheck.py
 退出码：0 = 全部通过；1 = 有断言失败。
-覆盖：预览令牌 签发→校验 往返（过期 / 篡改 / 超长 / iat 与 exp 同步向上取整）、ttl 边界解析、
+覆盖：预览令牌 签发→校验 往返（过期 / 篡改 / 严格小于 1800 秒的独占边界 / iat 与 exp 同步向上取整 /
+      iat 超前 5 秒容差）、ttl 边界解析、
       revalidate 请求体 JSON 与 sha256= 签名头（httpx.MockTransport，进程内）、
       工作流纯策略（app/policy.py：状态机 / 乐观锁 / 回滚目标 / 跨组织 / 权限矩阵 / 令牌窗口 / 两类 409 的
       conflict_type 与判定顺序）。
@@ -59,7 +60,7 @@ def check(name: str, fn) -> None:
         print(f"[PASS] {name}")
 
 
-def sign(ttl=1800):
+def sign(ttl=1799):
     return sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
@@ -72,17 +73,17 @@ def sign(ttl=1800):
 
 
 def roundtrip():
-    token, expires_at = sign(1800)
+    token, expires_at = sign(1799)
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
     assert claims.page_id == PAGE_ID and claims.version == 3
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
     assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
 
 
 def expired():
-    token, _ = sign(1800)
+    token, _ = sign(1799)
     try:
-        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT + timedelta(seconds=1801))
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT + timedelta(seconds=1800))
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_EXPIRED" and exc.status_code == 401
     else:
@@ -90,7 +91,7 @@ def expired():
 
 
 def tampered():
-    token, _ = sign(1800)
+    token, _ = sign(1799)
     head, body, sig = token.split(".")
     flipped = ("A" if sig[0] != "A" else "B") + sig[1:]
     try:
@@ -103,7 +104,7 @@ def tampered():
 
 def scope_mismatch():
     # 第 6 道：令牌只对签发时绑定的 page_id 有效；同页放行、跨页 401 SCOPE_MISMATCH
-    token, _ = sign(1800)
+    token, _ = sign(1799)
     other = uuid.UUID("44444444-4444-4444-8444-444444444444")
     try:
         verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=other)
@@ -116,9 +117,10 @@ def scope_mismatch():
 
 
 def too_long_forged():
-    # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门
+    # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门。
+    # 1800 秒是独占边界：exp-iat = 1800 必须被拒（严格小于 30 分钟）。
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-               "ver": 1, "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1801}
+               "ver": 1, "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1800}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     try:
@@ -126,7 +128,11 @@ def too_long_forged():
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
     else:
-        raise AssertionError("1801 秒令牌未被拒绝")
+        raise AssertionError("1800 秒令牌未被拒绝")
+    payload["exp"] = int(ISSUED_AT.timestamp()) + 1799
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
 
 
 def old_iat_still_valid():
@@ -140,9 +146,9 @@ def old_iat_still_valid():
 
 
 def future_iat():
-    # 第 4 道判定：iat 晚于校验方 600 秒 -> 令牌尚未生效；exp = iat + 1800 使时长恰好 30 分钟
+    # 第 4 道判定：iat 超前容差只有 5 秒；iat = now+6 立即拒，iat = now+5 在容差内放行。
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1,
-               "iat": int(ISSUED_AT.timestamp()) + 600, "exp": int(ISSUED_AT.timestamp()) + 600 + 1800}
+               "iat": int(ISSUED_AT.timestamp()) + 6, "exp": int(ISSUED_AT.timestamp()) + 6 + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     try:
@@ -150,11 +156,16 @@ def future_iat():
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_NOT_YET_VALID"
     else:
-        raise AssertionError("iat 晚于当前 3600 秒的令牌未被拒绝")
+        raise AssertionError("iat 晚于当前 6 秒的令牌未被拒绝")
+    payload["iat"] = int(ISSUED_AT.timestamp()) + 5
+    payload["exp"] = int(ISSUED_AT.timestamp()) + 5 + 1799
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
 
 
 def skew_within_tolerance():
-    # 容差不误伤：iat 早于 now 120 秒、exp = iat + 1800，四道判定全部通过
+    # 容差不误伤：iat 早于 now 120 秒、exp = iat + 1799，四道判定全部通过
     token, _ = sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
@@ -162,15 +173,15 @@ def skew_within_tolerance():
         site_id=SITE_ID,
         version=1,
         issued_at=ISSUED_AT - timedelta(seconds=120),
-        ttl_seconds=1800,
+        ttl_seconds=1799,
     )
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
 
 
 def exp_is_ceil():
-    # iat 与 exp 都向上取整：签发时刻带 900ms 时，1800 秒的令牌编码出的窗口仍是 1800，
-    # 必须被自己的校验端放行；而签发端对 1800.9 秒的请求照旧 422。
+    # iat 与 exp 都向上取整：签发时刻带 900ms 时，1799 秒的令牌编码出的窗口仍是 1799，
+    # 必须被自己的校验端放行；而签发端对 1800 秒及以上的请求一律拒绝。
     token, expires_at = sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
@@ -178,20 +189,20 @@ def exp_is_ceil():
         site_id=SITE_ID,
         version=3,
         issued_at=ISSUED_AT_FRACTIONAL,
-        ttl_seconds=1800,
+        ttl_seconds=1799,
     )
     verifier_claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT_FRACTIONAL)
-    assert (verifier_claims.expires_at - verifier_claims.issued_at).total_seconds() == 1800
+    assert (verifier_claims.expires_at - verifier_claims.issued_at).total_seconds() == 1799
     assert verifier_claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
     issued_epoch = math.ceil(ISSUED_AT_FRACTIONAL.timestamp())
     payload = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-               "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800}
+               "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     truncated = f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}"
-    # 伪造的 1800 秒窗口放行、1801 秒窗口被 401 拦下（闸门语义 = 编码窗口超过 30 分钟即拒）
+    # 伪造的 1799 秒窗口放行、1800 秒窗口被 401 拦下（闸门语义 = 编码窗口 >= 30 分钟即拒）
     assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_AT_FRACTIONAL).version == 1
-    payload["exp"] = issued_epoch + 1801
+    payload["exp"] = issued_epoch + 1800
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     try:
@@ -199,7 +210,7 @@ def exp_is_ceil():
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
     else:
-        raise AssertionError("ceil 后的令牌未被拦下")
+        raise AssertionError("ceil 后的 1800 秒令牌未被拦下")
     try:
         sign_preview_token(
             ZELF_CHECK_PHRASE,
@@ -208,18 +219,18 @@ def exp_is_ceil():
             site_id=SITE_ID,
             version=3,
             issued_at=ISSUED_AT_FRACTIONAL,
-            ttl_seconds=1800.9,
+            ttl_seconds=1800,
         )
     except PreviewTokenError as exc:
         assert exc.code == "PREVIEW_TTL_TOO_LONG"
     else:
-        raise AssertionError("签发端未拒绝 1800.9 秒")
+        raise AssertionError("签发端未拒绝 1800 秒")
 
 
 def ttl_edges():
     assert parse_ttl_seconds(1) == 1
-    assert parse_ttl_seconds(1800) == 1800
-    for value, code in ((1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")):
+    assert parse_ttl_seconds(1799) == 1799
+    for value, code in ((1800, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")):
         try:
             parse_ttl_seconds(value)
         except PreviewTokenError as exc:
@@ -353,9 +364,9 @@ def workflow_permissions():
 
 
 def workflow_preview_window():
-    for ttl in (1, 900, 1800):
+    for ttl in (1, 900, 1799):
         assert check_preview_window(ttl) == float(ttl)
-    for ttl, code in ((1800.5, "PREVIEW_TTL_TOO_LONG"), (1801, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID")):
+    for ttl, code in ((1800, "PREVIEW_TTL_TOO_LONG"), (1800.5, "PREVIEW_TTL_TOO_LONG"), (1801, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID")):
         try:
             check_preview_window(ttl)
         except PolicyError as exc:
@@ -383,16 +394,16 @@ def workflow_conflict_type():
 
 def main() -> int:
     checks = [
-        ("preview token sign -> verify roundtrip (exp-iat=1800)", roundtrip),
+        ("preview token sign -> verify roundtrip (exp-iat=1799)", roundtrip),
         ("expired token -> PREVIEW_TOKEN_EXPIRED", expired),
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
         ("token scope: page A token on page B -> PREVIEW_TOKEN_SCOPE_MISMATCH", scope_mismatch),
-        ("forged 1801s token -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
-        ("iat and exp both ceil: 1800s window at fractional second passes", exp_is_ceil),
+        ("forged 1800s token -> PREVIEW_TOKEN_TOO_LONG (1799s passes)", too_long_forged),
+        ("iat and exp both ceil: 1799s window at fractional second passes", exp_is_ceil),
         ("old iat (now-600s) still valid: expiry only from exp -> accepted", old_iat_still_valid),
-        ("future iat (now+3600s) -> PREVIEW_TOKEN_NOT_YET_VALID", future_iat),
-        ("older iat (-120s) accepted, remaining window 1680s", skew_within_tolerance),
-        ("parse_ttl_seconds edges: 1 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
+        ("future iat: now+6s rejected, now+5s accepted (5s skew)", future_iat),
+        ("older iat (-120s) accepted, remaining window 1679s", skew_within_tolerance),
+        ("parse_ttl_seconds edges: 1 / 1799 / 1800 / 1800.9 / 0.5 / 'abc'", ttl_edges),
         ("revalidate body JSON + ts/nonce-bound sha256= signature", revalidate_body_and_header),
         ("revalidate runtime target swap -> rejected, no request", revalidate_target_rejected),
         ("revalidate 307 -> redirect rejected", revalidate_redirect_rejected),
@@ -404,7 +415,7 @@ def main() -> int:
         ("workflow policy: rollback to unpublished -> 404 REVISION_NOT_FOUND", workflow_rollback_target),
         ("workflow policy: cross-org page -> 404 PAGE_NOT_FOUND", workflow_cross_org),
         ("workflow policy: editor cannot publish, publisher cannot submit", workflow_permissions),
-        ("workflow policy: preview window 1..1800s accepted, beyond rejected", workflow_preview_window),
+        ("workflow policy: preview window 1..1799s accepted, 1800s rejected", workflow_preview_window),
     ]
     for name, fn in checks:
         check(name, fn)

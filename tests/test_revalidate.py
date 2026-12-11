@@ -240,3 +240,68 @@ def test_signature_header_is_token68_compatible():
     # token68 值可直接放进请求头并被对端逐字读回（httpx 未做任何转义）
     with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"echo": r.headers["x-revalidate-signature"]}))) as echo:
         assert echo.post(S.REVALIDATE_URL, headers={"X-Revalidate-Signature": value}).json()["echo"] == value
+
+# ---------- webhook 接收端：nonce 单次消费（TTL 300s）----------
+
+
+def _replay_store():
+    from app.replay import NonceStore
+
+    return NonceStore(ttl_seconds=300, clock=lambda: 1000.0)
+
+
+def test_nonce_is_consumed_once_and_second_delivery_is_rejected():
+    from app.replay import accept_revalidate
+
+    store = _replay_store()
+    logs: list[str] = []
+    first = accept_revalidate(timestamp="1000", nonce="n1", signature_ok=True, store=store, now=1000.0, log=logs.append)
+    assert first.accepted is True and first.status_code == 200
+    second = accept_revalidate(timestamp="1000", nonce="n1", signature_ok=True, store=store, now=1000.0, log=logs.append)
+    assert second.accepted is False
+    assert second.status_code == 409
+    assert second.code == "REVALIDATE_NONCE_REPLAYED"
+    assert logs == ["revalidate replay rejected nonce=n1 ts=1000"]
+
+
+def test_nonce_is_reusable_after_ttl_expires():
+    from app.replay import accept_revalidate
+
+    store = _replay_store()
+    assert accept_revalidate(timestamp="1000", nonce="n2", signature_ok=True, store=store, now=1000.0).accepted
+    replay = accept_revalidate(timestamp="1299", nonce="n2", signature_ok=True, store=store, now=1299.0)
+    assert replay.code == "REVALIDATE_NONCE_REPLAYED", "TTL 边界内仍算重放"
+    after = accept_revalidate(timestamp="1300", nonce="n2", signature_ok=True, store=store, now=1300.0)
+    assert after.accepted is True, "过期后同一 nonce 可再次使用"
+
+
+def test_stale_or_future_timestamp_is_rejected_before_nonce():
+    from app.replay import accept_revalidate
+
+    store = _replay_store()
+    stale = accept_revalidate(timestamp="600", nonce="n3", signature_ok=True, store=store, now=1000.0)
+    assert stale.status_code == 400 and stale.code == "REVALIDATE_TIMESTAMP_STALE"
+    future = accept_revalidate(timestamp="1200", nonce="n4", signature_ok=True, store=store, now=1000.0)
+    assert future.status_code == 400 and future.code == "REVALIDATE_TIMESTAMP_INVALID"
+    assert len(store) == 0, "时间戳不合格时不消费 nonce"
+
+
+def test_bad_signature_is_rejected_before_nonce():
+    from app.replay import accept_revalidate
+
+    store = _replay_store()
+    bad = accept_revalidate(timestamp="1000", nonce="n5", signature_ok=False, store=store, now=1000.0)
+    assert bad.status_code == 401 and bad.code == "REVALIDATE_SIGNATURE_INVALID"
+    assert len(store) == 0
+
+
+def test_future_timestamp_skew_is_at_most_five_seconds():
+    """接收端超前容差收紧到 5 秒：ts = now+5 放行、now+6 拒绝，且被拒时不消费 nonce。"""
+    from app.replay import accept_revalidate
+
+    store = _replay_store()
+    inside = accept_revalidate(timestamp="1005", nonce="n6", signature_ok=True, store=store, now=1000.0)
+    assert inside.accepted is True
+    over = accept_revalidate(timestamp="1006", nonce="n7", signature_ok=True, store=store, now=1000.0)
+    assert over.status_code == 400 and over.code == "REVALIDATE_TIMESTAMP_INVALID"
+    assert len(store) == 1, "只有通过时间戳与签名两道闸门的请求才会消费 nonce"

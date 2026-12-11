@@ -130,13 +130,13 @@ def next_published_version(published_version: int) -> int:
   return published_version + 1
 
 def check_preview_window(ttl: Any, max_window: int = PREVIEW_MAX_WINDOW_SECONDS) -> float:
-  """预览令牌窗口：1..1800 秒之间（允许小数秒），超出即拒绝。"""
+  """预览令牌窗口：严格小于 1800 秒（>= 1800 即拒，允许小数秒），超出即拒绝。"""
   from .preview import PreviewTokenError, parse_ttl_seconds
 
   try:
     ttl_seconds = float(parse_ttl_seconds(ttl))
   except PreviewTokenError as exc:
     raise PolicyError(exc.status_code, exc.code, exc.message) from exc
-  if ttl_seconds > max_window:
-    raise PolicyError(400, "PREVIEW_TTL_TOO_LONG", f"预览令牌有效期超过 {max_window} 秒（30 分钟）")
+  if ttl_seconds >= max_window:
+    raise PolicyError(400, "PREVIEW_TTL_TOO_LONG", f"预览令牌有效期必须严格小于 {max_window} 秒（30 分钟）")
   return ttl_seconds

@@ -78,7 +78,7 @@ def settings(database) -> Settings:
         site_preview_secret=S.PREVIEW_SECRET,
         site_revalidate_url=S.REVALIDATE_URL,
         site_revalidate_secret=S.REVALIDATE_SECRET,
-        preview_ttl_seconds=1800,
+        preview_ttl_seconds=1799,
         revalidate_timeout_seconds=5,
     )
 

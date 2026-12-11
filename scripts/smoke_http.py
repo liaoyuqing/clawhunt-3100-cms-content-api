@@ -183,7 +183,7 @@ def main() -> int:
         site_preview_secret=preview_key,
         site_revalidate_url=SMOKE_REVALIDATE_URL,
         site_revalidate_secret=signing_key,
-        preview_ttl_seconds=1800,
+    preview_ttl_seconds=1799,
     )
 
     def to_receiver(request: httpx.Request) -> httpx.Response:

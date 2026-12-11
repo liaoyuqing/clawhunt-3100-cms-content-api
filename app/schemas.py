@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .preview import MAX_TTL_SECONDS, MIN_TTL_SECONDS
+from .preview import DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_TTL_SECONDS
 
 MAX_BLOCKS = 60
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -268,15 +268,15 @@ class PreviewTokenOut(BaseModel):
 
 class PreviewTokenIn(StrictModel):
     ttl_seconds: Any = Field(
-        default=MAX_TTL_SECONDS,
+        default=DEFAULT_TTL_SECONDS,
         title="预览令牌有效期（秒）",
         description=(
-            f"实现为 ttl > {MAX_TTL_SECONDS} 才拒绝（AC3 原文：签发超过 30 分钟的预览令牌被拒绝）：{MAX_TTL_SECONDS} 秒"
-            f"恰好等于 30 分钟、不算超过，故允许，也是默认值；{MAX_TTL_SECONDS + 1} 秒起返回 400 PREVIEW_TTL_TOO_LONG"
+            f"实现为严格小于 {MAX_TTL_SECONDS} 秒才放行（AC3：超过 30 分钟的预览令牌被拒绝）：{MAX_TTL_SECONDS} 秒本身"
+            f"按拒绝处理，默认取 {DEFAULT_TTL_SECONDS} 秒；ttl_seconds >= {MAX_TTL_SECONDS} 返回 400 PREVIEW_TTL_TOO_LONG"
             f"（业务规则拒绝，附 max_seconds），低于 {MIN_TTL_SECONDS} 秒或不是数字返回 422 PREVIEW_TTL_INVALID"
-            f"（请求体字段校验），区间内允许小数秒"
+            f"（请求体字段校验），(0, 1800) 区间内允许小数秒"
         ),
-        json_schema_extra={"minimum": MIN_TTL_SECONDS, "maximum": MAX_TTL_SECONDS, "type": "number"},
+        json_schema_extra={"minimum": MIN_TTL_SECONDS, "exclusiveMaximum": MAX_TTL_SECONDS, "type": "number"},
     )
 
 

@@ -34,7 +34,7 @@ ISSUED_AT = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 ISSUED_FRACTIONAL = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=timezone.utc)
 
 
-def _sign(ttl: float = 1800, issued_at: datetime = ISSUED_AT):
+def _sign(ttl: float = 1799, issued_at: datetime = ISSUED_AT):
     return sign_preview_token(
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
@@ -58,23 +58,23 @@ def _forge(payload: dict) -> str:
 
 
 def test_offline_sign_verify_roundtrip():
-    token, expires_at = _sign(1800)
+    token, expires_at = _sign(1799)
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
     assert claims.page_id == PAGE_ID and claims.site_id == SITE_ID and claims.version == 3
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
     assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
 
 
 def test_offline_expired_token_is_rejected():
-    token, _ = _sign(1800)
+    token, _ = _sign(1799)
     with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT + timedelta(seconds=1801))
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT + timedelta(seconds=1800))
     assert excinfo.value.code == "PREVIEW_TOKEN_EXPIRED"
     assert excinfo.value.status_code == 401
 
 
 def test_offline_tampered_signature_is_rejected():
-    token, _ = _sign(1800)
+    token, _ = _sign(1799)
     head, body, sig = token.split(".")
     flipped = ("A" if sig[0] != "A" else "B") + sig[1:]
     with pytest.raises(PreviewTokenError) as excinfo:
@@ -82,49 +82,52 @@ def test_offline_tampered_signature_is_rejected():
     assert excinfo.value.code == "PREVIEW_TOKEN_INVALID"
 
 
-def test_offline_forged_over_thirty_minutes_is_rejected():
+def test_offline_forged_at_or_over_thirty_minutes_is_rejected():
+    """独占边界：exp-iat = 1800 与 1801 都必须 401 TOO_LONG，1799 才放行。"""
     epoch = int(ISSUED_AT.timestamp())
-    token = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                    "ver": 1, "iat": epoch, "exp": epoch + 1801})
-    with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+    for window in (1800, 1801):
+        token = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                        "ver": 1, "iat": epoch, "exp": epoch + window})
+        with pytest.raises(PreviewTokenError) as excinfo:
+            verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
+        assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+    ok = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
+                 "ver": 1, "iat": epoch, "exp": epoch + 1799})
+    assert verify_preview_token(ZELF_CHECK_PHRASE, ok, now=ISSUED_AT).version == 1
 
 
-def test_offline_iat_and_exp_both_ceil_keep_thirty_minute_window():
-    token, _ = _sign(1800, ISSUED_FRACTIONAL)
+def test_offline_encoded_window_stays_strictly_below_1800():
+    token, _ = _sign(1799, ISSUED_FRACTIONAL)
     payload = _decode_body(token)
     assert payload["iat"] == math.ceil(ISSUED_FRACTIONAL.timestamp())
-    assert payload["exp"] - payload["iat"] == 1800
+    assert payload["exp"] - payload["iat"] == 1799
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
 
 
-def test_offline_forged_thirty_minute_window_passes_and_1801_is_rejected():
-    issued_epoch = int(ISSUED_AT.timestamp())
-    exact = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                    "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1800})
-    assert verify_preview_token(ZELF_CHECK_PHRASE, exact, now=ISSUED_AT).version == 1
-    longer = _forge({"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID),
-                     "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1801})
-    with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, longer, now=ISSUED_AT)
-    assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+def test_offline_fractional_ttl_window_never_reaches_1800():
+    """1199.99 与 1799.99 这类小数 ttl：编码窗口 = floor(ttl)，绝不因取整变成 1800 而被自家校验端拒绝。"""
+    for ttl in (1799.5, 1799.99):
+        token, _ = _sign(ttl, ISSUED_FRACTIONAL)
+        payload = _decode_body(token)
+        assert payload["exp"] - payload["iat"] == math.floor(ttl)
+        assert payload["exp"] - payload["iat"] < 1800
+        assert verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL).version == 3
 
 
-def test_offline_fractional_ttl_over_limit_is_rejected_by_signer():
-    with pytest.raises(PreviewTokenError) as excinfo:
-        _sign(1800.9, ISSUED_FRACTIONAL)
-    assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
+def test_offline_ttl_at_or_over_limit_is_rejected_by_signer():
+    for ttl in (1800, 1800.9):
+        with pytest.raises(PreviewTokenError) as excinfo:
+            _sign(ttl, ISSUED_FRACTIONAL)
+        assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
 
 
-@pytest.mark.parametrize("value, expected", [(1, "ok"), (1800, "ok")])
-def test_offline_ttl_edges_ok(value, expected):
+@pytest.mark.parametrize("value", [1, 900, 1799])
+def test_offline_ttl_edges_ok(value):
     assert parse_ttl_seconds(value) == value
-    assert expected == "ok"
 
 
-@pytest.mark.parametrize("value, code", [(1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")])
+@pytest.mark.parametrize("value, code", [(1800, "PREVIEW_TTL_TOO_LONG"), (1800.9, "PREVIEW_TTL_TOO_LONG"), (0.5, "PREVIEW_TTL_INVALID"), ("abc", "PREVIEW_TTL_INVALID")])
 def test_offline_ttl_edges_rejected(value, code):
     with pytest.raises(PreviewTokenError) as excinfo:
         parse_ttl_seconds(value)
@@ -238,6 +241,7 @@ def test_offline_conflict_type_separates_version_and_state():
     assert state.value.code == "INVALID_STATE"
     assert state.value.as_detail()["conflict_type"] == "state"
 
+
 def test_offline_old_iat_is_still_valid():
     """只由 exp 决定有效期（离线）：iat 早于校验方 600 秒、尚未过期即放行，剩余 300 秒。"""
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -258,7 +262,7 @@ def test_offline_old_iat_is_still_valid():
 
 def test_offline_token_scope_is_bound_to_page():
     """第 6 道判定（离线）：同一令牌换页面校验即 401 SCOPE_MISMATCH，不依赖数据库。"""
-    token, _ = _sign(1800)
+    token, _ = _sign(1799)
     other = uuid.UUID("44444444-4444-4444-8444-444444444444")
     with pytest.raises(PreviewTokenError) as excinfo:
         verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT, page_id=other)
@@ -268,20 +272,13 @@ def test_offline_token_scope_is_bound_to_page():
 
 
 def test_offline_future_iat_is_rejected():
-    """第 4 道判定（离线）：iat 晚于校验方 600 秒即 401 NOT_YET_VALID。"""
+    """第 4 道判定（离线）：超前容差 5 秒；now+6 即 401 NOT_YET_VALID，now+5 放行。"""
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    payload = {
-        "v": 1,
-        "pid": str(PAGE_ID),
-        "oid": str(ORG_ID),
-        "sid": str(SITE_ID),
-        "ver": 1,
-        "iat": int(now.timestamp()) + 600,
-        "exp": int(now.timestamp()) + 600 + 1800,
-    }
-    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
+    base = {"v": 1, "pid": str(PAGE_ID), "oid": str(ORG_ID), "sid": str(SITE_ID), "ver": 1}
+    token = _forge({**base, "iat": int(now.timestamp()) + 6, "exp": int(now.timestamp()) + 6 + 1799})
     with pytest.raises(PreviewTokenError) as excinfo:
-        verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
+        verify_preview_token(ZELF_CHECK_PHRASE, token, now=now)
     assert excinfo.value.code == "PREVIEW_TOKEN_NOT_YET_VALID"
     assert excinfo.value.status_code == 401
+    inside = _forge({**base, "iat": int(now.timestamp()) + 5, "exp": int(now.timestamp()) + 5 + 1799})
+    assert verify_preview_token(ZELF_CHECK_PHRASE, inside, now=now).issued_at - now == timedelta(seconds=5)
