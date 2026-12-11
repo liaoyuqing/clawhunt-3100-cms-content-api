@@ -1,4 +1,4 @@
-"""无需员工登录的读取接口：线上页面与预览。"""
+"""读取接口：线上页面公开；预览页要求员工凭据 + 预览令牌，按员工 org_id 隔离。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from ..errors import api_error
 from ..models import SitePage
 from ..preview import PreviewTokenError, verify_preview_token
 from ..schemas import LivePageOut, PreviewPageOut, SnapshotBlockOut
+from ..security import StaffPrincipal, require
 from ..services import pages as page_service
 from ..services import workflow
 from .deps import get_clock, get_session
@@ -53,6 +54,7 @@ def read_preview_page(
     page_id: uuid.UUID,
     request: Request,
     token: str = Query(min_length=1),
+    staff: StaffPrincipal = Depends(require("content.preview")),
     session: Session = Depends(get_session),
     clock: Callable[[], datetime] = Depends(get_clock),
 ) -> PreviewPageOut:
@@ -62,7 +64,11 @@ def read_preview_page(
     except PreviewTokenError as exc:
         raise api_error(exc.status_code, exc.code, exc.message) from exc
     page = session.execute(
-        select(SitePage).where(SitePage.id == page_id, SitePage.deleted_at.is_(None))
+        select(SitePage).where(
+            SitePage.id == page_id,
+            SitePage.org_id == staff.org_id,
+            SitePage.deleted_at.is_(None),
+        )
     ).scalar_one_or_none()
     if page is None:
         raise api_error(404, "PAGE_NOT_FOUND", "页面不存在")

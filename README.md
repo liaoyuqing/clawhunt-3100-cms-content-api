@@ -155,7 +155,7 @@ OFFLINE_SELFCHECK_EXIT=0
 | POST | `/api/site-admin/pages/{page_id}/revalidate` | 重试重新生成 |
 | POST/GET | `/api/site-admin/media` | 登记与查询素材，维护引用计数 |
 | GET | `/api/site-pages/{site_id}/{slug}` | 线上页面（免登录） |
-| GET | `/api/site-preview/{page_id}?token=` | 预览页（免登录，凭令牌） |
+| GET | `/api/site-preview/{page_id}?token=` | 预览页（员工凭据 + 令牌，按 org_id 隔离） |
 
 完整契约见 `docs/api/openapi.json`，可重新生成：
 
@@ -213,6 +213,8 @@ draft/published --archive--> archived   （published 归档时一并下线）
 `v`（协议版本）、`pid`（页面 id）、`ver`（签发时的 lock_version）、`iat`、`exp`——**不带 `org_id` / `site_id`**，
 令牌即使被浏览器或日志留存，也拿不到租户与站点标识；需要 `site_id` 时由服务端从页面记录取
 （`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
+读取路由同时要求 `X-Staff-Token`（`content.preview` 权限），并把 `staff.org_id` 写进查询条件；
+跨组织请求在取内容前就按 404 处理，不能靠猜 `page_id` 读别的组织页面。令牌本身仍不带租户字段。
 签名为 HMAC-SHA256，密钥取 `SITE_PREVIEW_SECRET`。有效期口径是**严格小于 1800 秒**（允许小数秒，区间 (0, 1800)）：
 用 `Decimal(str(value))` 精确比较，实现是 `ttl >= 1800` 即拒绝——1800 秒本身（= 30 分钟整）也按拒绝处理，
 默认值取 1799 秒（严格小于 30 分钟的最大整秒值）；`1800`、`1800.5`、`1801` 全部落入拒绝分支。
