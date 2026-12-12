@@ -27,7 +27,7 @@ from app.security import StubStaffDirectory  # noqa: E402
 
 # 迁移建的五张业务表 + alembic 自己的版本表；清理走 DROP SCHEMA ... CASCADE，不再逐表 DROP。
 TABLES = (
-    "preview_nonce, site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media, alembic_version"
+    "site_revalidate_delivery, site_page_block, site_page_revision, site_page, site_media, alembic_version"
 )
 
 

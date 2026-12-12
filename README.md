@@ -19,7 +19,6 @@ app/
   api/deps.py           会话与时钟依赖
   services/pages.py     页面、区块、媒体的写路径与乐观锁
   services/workflow.py  状态机、版本快照、回滚、已发布快照
-  services/preview_nonce.py 预览令牌 nonce 一次性消费（原子 INSERT）
   services/deliveries.py 发布后 webhook 投递与重试
   models.py             SQLAlchemy 模型
   schemas.py            Pydantic 请求/响应模型与区块校验
@@ -29,7 +28,7 @@ app/
 migrations/             Alembic 迁移
 scripts/export_openapi.py  导出 OpenAPI 文档到 docs/api/openapi.json
 scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，15 项断言
-tests/                 pytest 套件（自建一次性 schema；test_acceptance.py 为 4 条验收快速回归）
+tests/                 pytest 套件（自建一次性 schema；test_acceptance.py 为 5 条验收快速回归）
 ```
 
 ## 环境变量
@@ -41,7 +40,7 @@ tests/                 pytest 套件（自建一次性 schema；test_acceptance.
 | `SITE_PREVIEW_SECRET` | 是 | 预览令牌 HMAC 密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `PREVIEW_TTL_SECONDS` | 否 | 预览令牌默认有效期，默认 1799 秒；实现为 `ttl > 1800` 才拒绝，1800 秒（30 分钟整）允许 |
 | `SITE_REVALIDATE_URL` | 是 | 官网前端接收重新生成请求的地址；必须是 https 公网域名，不得是 IP 字面量/内网主机，不得带 query 或 fragment |
-| `PREVIEW_SECRETS` | 否 | kid→secret 的 JSON 映射（如 `{"v1":"...","v2":"..."}`），用于轮换；未设置时回落到 `SITE_PREVIEW_SECRET`/`v1`，每个值仍须 ≥16 位且非占位值 |
+| `PREVIEW_SECRETS` | 否 | kid→secret 的 JSON 对象（如 `{"v1":"...","v2":"..."}`）；未设置回落到 `SITE_PREVIEW_SECRET`/`v1`；空对象、重复 kid、短值、占位值都在启动期拒绝 |
 | `PREVIEW_ACTIVE_KID` | 否 | 当前签发使用的 kid，默认 `v1`；映射非空时必须在 `PREVIEW_SECRETS` 中 |
 | `SITE_REVALIDATE_SECRET` | 是 | webhook 请求体签名密钥；≥16 位随机串，缺失/空白/占位值即启动失败 |
 | `REVALIDATE_TIMEOUT_SECONDS` | 否 | webhook 超时，默认 5 |
@@ -130,7 +129,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 241 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 253 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
@@ -158,7 +157,7 @@ OFFLINE_SELFCHECK_EXIT=0
 | POST | `/api/site-admin/pages/{page_id}/revalidate` | 重试重新生成 |
 | POST/GET | `/api/site-admin/media` | 登记与查询素材，维护引用计数 |
 | GET | `/api/site-pages/{site_id}/{slug}` | 线上页面（免登录） |
-| GET | `/api/site-preview/{page_id}` | 预览页：只凭签名令牌（`X-Preview-Token` 头），读已发布快照，按令牌内 org_id 与 nonce 隔离 |
+| GET | `/api/site-preview/{page_id}` | 预览页：只凭签名令牌（`X-Preview-Token` 头），TTL 内可重复读，只读已发布快照，按令牌内 org_id 隔离 |
 
 完整契约见 `docs/api/openapi.json`，可重新生成：
 
@@ -213,14 +212,14 @@ draft/published --archive--> archived   （published 归档时一并下线）
 ## 预览令牌
 
 格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 8 个字段：
-`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时页面的 published_version，端点据此拒绝已翻篇的旧预览）、`iat`、`exp`、`kid`（密钥 id）、`nonce`（一次性随机串）。
+`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时页面的 published_version，端点据此拒绝已翻篇的旧预览）、`iat`、`exp`、`kid`（密钥 id）。
 `site_id` 不写入令牌，需要时由服务端从页面记录取（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
-读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope、`ver` 与已发布版本一致、nonce 一次性消费；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
+读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope、`ver` 与已发布版本一致；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
 内容只取 `published_version` 指向的已发布快照；令牌的 `ver` 必须等于当前 `page.published_version`，页面重新发布后旧令牌 401 `PREVIEW_TOKEN_SCOPE_MISMATCH`；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
-同一 nonce 第二次到达在内容读取前返回 `401 PREVIEW_TOKEN_REPLAYED`。
+同一令牌在 TTL 内可重复读取（只读、单页、绑定 org），不因单次使用失效；重放窗口 ≤30 分钟、对象仅为已发布版本，故不做一次性消费；若需更强约束可加 IP/速率限制（未实现，明示）。
 因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
-同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），nonce 只存一次性记录，令牌本身不落库、不写日志。
+同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），本身不落库、不写日志。
 签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_SECRET_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
 用 `Decimal(str(value))` 精确比较，实现是 `ttl > 1800` 才拒绝——1800 秒本身（= 30 分钟整）允许，
 默认值取 1799 秒；`1800` 放行，`1800.5`、`1801` 落入拒绝分支。
@@ -348,7 +347,6 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
 | 401 | `PREVIEW_TTL_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何有效期超过 30 分钟的令牌（1800 秒整允许） |
 | 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 5 秒以上（时钟偏差容差外） |
-| 401 | `PREVIEW_TOKEN_REPLAYED` | 同一 nonce 第二次消费：一次性令牌已用过 |
 | 401 | `PREVIEW_SECRET_UNKNOWN` | 令牌 `kid` 不在 `PREVIEW_SECRETS`/默认映射中（密钥已退役或配置缺失） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |

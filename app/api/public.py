@@ -16,7 +16,6 @@ from ..preview import PreviewTokenError, verify_preview_token
 from ..schemas import LivePageOut, PreviewPageOut, SnapshotBlockOut
 from ..services import pages as page_service
 from ..services import workflow
-from ..services.preview_nonce import consume_preview_nonce
 from .deps import get_clock, get_session
 
 router = APIRouter(tags=["public"])
@@ -57,7 +56,7 @@ def read_preview_page(
     session: Session = Depends(get_session),
     clock: Callable[[], datetime] = Depends(get_clock),
 ) -> PreviewPageOut:
-    """纯令牌鉴权 + 一次性 nonce；令牌走 X-Preview-Token 头，不进 URL；只读已发布快照，草稿不出现。"""
+    """纯令牌鉴权；令牌走 X-Preview-Token 头，不进 URL；TTL 内可重复读取，只读已发布快照，草稿不出现。"""
     settings = request.app.state.settings
     try:
         claims = verify_preview_token(
@@ -80,8 +79,6 @@ def read_preview_page(
     if claims.version != page.published_version:
         raise api_error(401, "PREVIEW_TOKEN_SCOPE_MISMATCH", "预览令牌绑定的已发布版本已变更")
     snapshot = workflow.published_content(session, page)
-    if not consume_preview_nonce(session, claims.nonce, clock()):
-        raise api_error(401, "PREVIEW_TOKEN_REPLAYED", "预览令牌已被使用（nonce 一次性）")
     return PreviewPageOut(
         page_id=page.id,
         site_id=page.site_id,

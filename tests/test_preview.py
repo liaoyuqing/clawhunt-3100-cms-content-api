@@ -287,12 +287,12 @@ def test_preview_token_reads_its_own_page(client):
 
 
 def test_preview_payload_binds_org_and_response_still_has_site(client):
-    """令牌签名绑定 org_id 与 kid/nonce；不写 site_id，响应 site_id 由页面记录取。"""
+    """令牌签名绑定 org_id 与 kid；不写 site_id，响应 site_id 由页面记录取。"""
     page = _published(client)
     token = _issue(client, page).json()["token"]
     payload = json.loads(_b64url_decode(token.split(".")[1]))
-    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid", "nonce"}
-    assert payload["kid"] == "v1" and len(payload["nonce"]) == 32
+    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid"}
+    assert payload["kid"] == "v1"
     assert payload["org"] == str(S.ORG_ID) and "sid" not in payload
     preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
@@ -370,7 +370,7 @@ def _forge_token(page, issued_at, ttl_seconds):
         "iat": int(issued_at.timestamp()),
         "exp": int((issued_at + timedelta(seconds=ttl_seconds)).timestamp()),
         "kid": "v1",
-        "nonce": uuid.uuid4().hex,
+
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -563,15 +563,16 @@ def test_preview_response_does_not_expose_version(client):
     assert "version" not in schema["properties"]
     detail = client.get(f"/api/site-admin/pages/{page['id']}", headers=S.auth()).json()
     assert detail["version"] == page["version"]
-def test_preview_token_nonce_is_single_use(client):
-    """安全：nonce 原子 INSERT 一次性消费；同一令牌重放必须 401。"""
+def test_preview_token_is_reusable_within_ttl(client, clock):
+    """安全：同一令牌在 TTL 内可多次只读同一已发布页面，不因使用次数失效。"""
     page = _published(client)
     token = _issue(client, page).json()["token"]
     first = _preview(client, page['id'], token)
     assert first.status_code == 200
-    replay = _preview(client, page['id'], token)
-    assert replay.status_code == 401
-    assert replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
+    clock.advance(seconds=60)
+    second = _preview(client, page['id'], token)
+    assert second.status_code == 200
+    assert second.json() == first.json()
 
 
 def test_unknown_kid_is_401_not_500(client, clock):

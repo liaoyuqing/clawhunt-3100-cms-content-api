@@ -81,3 +81,33 @@ def test_preview_secrets_placeholder_is_rejected(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("PREVIEW_SECRETS", '{"v2": "insecure-default-preview-secret"}')
     with pytest.raises(RuntimeError, match="PREVIEW_SECRETS"):
         get_settings()
+
+
+@pytest.mark.parametrize("raw", ["not-json", "[]", '"x"', '{"v1":"a"'])
+def test_preview_secrets_json_must_be_object(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", raw)
+    with pytest.raises(RuntimeError, match="PREVIEW_SECRETS"):
+        get_settings()
+
+
+@pytest.mark.parametrize("raw", ['{"v1":"short"}', '{"v1":"insecure-default-preview-secret"}'])
+def test_preview_secrets_values_reuse_require_secret(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", raw)
+    with pytest.raises(RuntimeError, match="PREVIEW_SECRETS"):
+        get_settings()
+
+
+def test_preview_secrets_empty_object_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", "{}")
+    with pytest.raises(RuntimeError, match="空对象"):
+        get_settings()
+
+
+def test_preview_secrets_duplicate_kid_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    monkeypatch.setenv("PREVIEW_SECRETS", '{"v1":"rotate-secret-v1-0001","v1":"rotate-secret-v1-0002"}')
+    with pytest.raises(RuntimeError, match="重复"):
+        get_settings()

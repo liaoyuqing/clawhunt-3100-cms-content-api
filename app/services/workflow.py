@@ -22,6 +22,7 @@ from ..schemas import RollbackIn, TransitionIn, media_refs_from_payload
 from ..security import StaffPrincipal
 from .pages import get_page, load_blocks, media_counts, sync_media_usage
 from .serializers import revision_out
+from .state_machine import approve_page, rollback_page, submit_page
 
 
 def _enforce(page: SitePage, staff: StaffPrincipal, action: str, expected: int) -> None:
@@ -77,27 +78,24 @@ def _write_revision(
 
 def submit(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    _enforce(page, staff, "submit", body.version)
-    page.status = next_status("submit")
-    page.lock_version += 1
-    page.updated_at = now
+    try:
+        submit_page(page, staff, body.version, now)
+    except PolicyError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
     session.flush()
     return page
 
 
 def approve(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: TransitionIn, now: datetime) -> SitePage:
   page = get_page(session, staff, page_id, for_update=True)
-  _enforce(page, staff, "approve", body.version)
-  blocks = load_blocks(session, page.id)
-  new_version = next_published_version(page.published_version)
-  _write_revision(session, page, blocks, new_version, staff, now)
-  page.live_version = new_version
-  page.published_version = new_version
-  page.published_at = now
-  page.status = "published"
-  page.lock_version += 1
-  page.updated_at = now
-  page.last_rejection_reason = None
+
+  def _write(page: SitePage, version: int, at: datetime) -> None:
+      _write_revision(session, page, load_blocks(session, page.id), version, staff, at)
+
+  try:
+      approve_page(page, staff, body.version, now, _write)
+  except PolicyError as exc:
+      raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
   session.flush()
   return page
 
@@ -163,8 +161,13 @@ def rollback(
     now: datetime,
 ) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    _enforce(page, staff, "rollback", body.version)
-    snapshot = _resolve_snapshot(session, page, target_version)
+    try:
+        snapshot = rollback_page(
+            page, staff, body.version, target_version, now,
+            lambda target: _resolve_snapshot(session, page, target),
+        )
+    except PolicyError as exc:
+        raise api_error(exc.status_code, exc.code, exc.message, **exc.extra) from exc
     current = load_blocks(session, page.id)
     before = media_counts(current)
     for row in current:
@@ -191,12 +194,6 @@ def rollback(
             )
         )
     sync_media_usage(session, before, after, now)
-    page.title = snapshot.get("title") or page.title
-    page.summary = snapshot.get("summary")
-    page.status = next_status("rollback")
-    page.lock_version += 1
-    page.updated_at = now
-    page.last_rejection_reason = None
     session.flush()
     return page
 

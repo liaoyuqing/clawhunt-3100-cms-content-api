@@ -65,7 +65,6 @@ class PreviewClaims:
     issued_at: datetime
     expires_at: datetime
     kid: str = "v1"
-    nonce: str = ""
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -89,7 +88,6 @@ def sign_preview_token(
   issued_at: datetime,
   ttl_seconds: object = DEFAULT_TTL_SECONDS,
   kid: str = "v1",
-  nonce: str | None = None,
 ) -> tuple[str, datetime]:
   """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。
 
@@ -105,7 +103,6 @@ def sign_preview_token(
     "org": str(org_id),
     "ver": int(version),
     "kid": str(kid),
-    "nonce": nonce or uuid.uuid4().hex,
     # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1800，1800 秒整允许。
     # 若 exp 也向上取整，fractional ttl（如 1799.99）可能被抬到 1801 秒窗口而遭自家校验端拒绝，
     # 故 exp 用 ttl 的整数部分，窗口只会比真实时长偏短（提前失效，安全方向），绝不会跨过边界。
@@ -153,7 +150,6 @@ def verify_preview_token(
       issued_at=datetime.fromtimestamp(int(payload["iat"]), tz=timezone.utc),
       expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc),
       kid=kid,
-      nonce=str(payload.get("nonce", "")),
     )
   except (ValueError, KeyError, TypeError) as exc:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "令牌内容不完整") from exc

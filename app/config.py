@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -86,6 +88,35 @@ def require_secret(name: str, raw: object, *, min_length: int = 16) -> str:
     return value
 
 
+def parse_preview_secrets(raw: str | None) -> dict[str, str]:
+    """PREVIEW_SECRETS 只从环境变量读取：json.loads 后必须是 dict[str,str]，空对象/短值/占位值/重复键一律启动失败。"""
+    if raw is None or not raw.strip():
+        return {}
+
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        data: dict[str, object] = {}
+        for key, value in pairs:
+            if key in data:
+                raise RuntimeError(f"PREVIEW_SECRETS 含重复 kid={key!r}：轮换映射的键必须唯一")
+            data[key] = value
+        return data
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError("PREVIEW_SECRETS 必须是合法 JSON 对象") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("PREVIEW_SECRETS 必须是 JSON 对象（kid→secret）")
+    if not data:
+        raise RuntimeError("PREVIEW_SECRETS 不能是空对象；不轮换时请删除该环境变量")
+    for kid, secret in data.items():
+        if not isinstance(kid, str) or not kid:
+            raise RuntimeError("PREVIEW_SECRETS 的 kid 必须是非空字符串")
+        if not isinstance(secret, str):
+            raise RuntimeError(f"PREVIEW_SECRETS[{kid}] 必须是字符串")
+        require_secret(f"PREVIEW_SECRETS[{kid}]", secret)
+    return {str(kid): str(secret) for kid, secret in data.items()}
+
 class Settings(BaseSettings):
     """进程启动所需的全部配置；缺任何一项都直接启动失败，不留默认密钥。"""
 
@@ -143,9 +174,10 @@ class Settings(BaseSettings):
 
 
 def get_settings() -> Settings:
-    """进程启动唯一入口：任一必填项缺失都转成 RuntimeError，不静默回落到默认值。"""
+    """进程启动唯一入口：先显式解析 PREVIEW_SECRETS，再构造 Settings；任一必填项缺失都转成 RuntimeError。"""
+    preview_secrets = parse_preview_secrets(os.environ.get("PREVIEW_SECRETS"))
     try:
-        return Settings()
+        return Settings(preview_secrets=preview_secrets)
     except ValidationError as exc:
         missing = sorted({
             REQUIRED_ENV_NAMES.get(str(item["loc"][0]), str(item["loc"][0]))

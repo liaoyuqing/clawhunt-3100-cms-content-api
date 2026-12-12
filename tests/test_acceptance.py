@@ -27,8 +27,8 @@ def test_preview_scope(client, clock):
     h = {"X-Preview-Token": tok}
     first = client.get(f"/api/site-preview/{page['id']}", headers=h)
     assert first.status_code == 200 and first.json()["blocks"][0]["payload"]["heading"] == "线上"
-    replay = client.get(f"/api/site-preview/{page['id']}", headers=h)
-    assert replay.status_code == 401 and replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
+    again = client.get(f"/api/site-preview/{page['id']}", headers=h)
+    assert again.status_code == 200
     draft = S.create_page(client, slug="pricing")
     dtok = client.post(f"/api/site-admin/pages/{draft['id']}/preview-token", json={}, headers=S.auth()).json()["token"]
     d1 = client.get(f"/api/site-preview/{draft['id']}", headers={"X-Preview-Token": dtok})
