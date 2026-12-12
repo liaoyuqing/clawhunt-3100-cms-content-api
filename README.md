@@ -286,7 +286,12 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
   300 秒内同 nonce 第二次到达返回 `409 REVALIDATE_NONCE_REPLAYED` 并记日志；生产可把 `NonceStore`
   换成 Redis `SET key NX EX 300` 实现同一接口。
 
-投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数）。webhook 失败不回滚发布，
+- **幂等**：请求头带 `Idempotency-Key: sha256("path|version|ts")`（ts 取该版本的发布时间，重试稳定不变）。
+  投递前先以该键 `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` 占位，未插入行（rowcount=0）说明
+  同一 key 已成功投递过，直接返回 200 且 `revalidate.status="duplicate"`，**不再触发下游**；失败行的键置空，
+  重试复用同一 key 重新投递。
+
+投递结果写入 `site_revalidate_delivery`（状态、响应码、错误、尝试次数、幂等键）。webhook 失败不回滚发布，
 接口仍返回 200 并在 `revalidate.status` 标为 `failed`，可用 `POST /api/site-admin/pages/{page_id}/revalidate` 重试。
 
 ## 权限

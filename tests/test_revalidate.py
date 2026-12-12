@@ -307,3 +307,41 @@ def test_future_timestamp_skew_is_at_most_five_seconds():
     over = accept_revalidate(timestamp="1006", nonce="n7", signature_ok=True, store=store, now=1000.0)
     assert over.status_code == 400 and over.code == "REVALIDATE_TIMESTAMP_INVALID"
     assert len(store) == 1, "只有通过时间戳与签名两道闸门的请求才会消费 nonce"
+
+
+def test_webhook_carries_idempotency_key_of_path_version_ts(client, revalidate):
+    """Idempotency-Key = sha256("path|version|ts")，与请求体的 path/version/ts 三项一一对应。"""
+    page = S.submit_page(client, S.create_page(client))
+    S.approve_page(client, page)
+    call = revalidate.calls[0]
+    body = call["json"]
+    expected = hashlib.sha256(f"{body['path']}|{body['version']}|{body['ts']}".encode("utf-8")).hexdigest()
+    assert call["headers"]["idempotency-key"] == expected
+
+
+def test_duplicate_delivery_returns_200_and_skips_webhook(client, revalidate):
+    """同一个 key 重放两次：第二次直接 200 duplicate，不再触发下游 webhook。"""
+    page = S.submit_page(client, S.create_page(client))
+    S.approve_page(client, page)
+    assert len(revalidate.calls) == 1
+    replay = client.post(f"/api/site-admin/pages/{page['id']}/revalidate", json={}, headers=S.auth())
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "duplicate"
+    assert replay.json()["response_status"] == 200
+    assert len(revalidate.calls) == 1
+
+
+def test_retry_after_failure_reuses_the_same_idempotency_key(client, revalidate):
+    """失败后重试复用同一 key：两次出站头一致，成功后同一 key 再重放仍是 duplicate。"""
+    page = S.submit_page(client, S.create_page(client))
+    revalidate.status_code = 503
+    S.approve_page(client, page)
+    first_key = revalidate.calls[0]["headers"]["idempotency-key"]
+    revalidate.status_code = 200
+    retry = client.post(f"/api/site-admin/pages/{page['id']}/revalidate", json={}, headers=S.auth())
+    assert retry.status_code == 200 and retry.json()["status"] == "delivered"
+    assert len(revalidate.calls) == 2
+    assert revalidate.calls[1]["headers"]["idempotency-key"] == first_key
+    again = client.post(f"/api/site-admin/pages/{page['id']}/revalidate", json={}, headers=S.auth())
+    assert again.json()["status"] == "duplicate"
+    assert len(revalidate.calls) == 2

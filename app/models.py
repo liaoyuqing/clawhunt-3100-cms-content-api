@@ -141,3 +141,5 @@ class SiteRevalidateDelivery(BusinessMixin, Base):
     response_status: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # 幂等键 = sha256(path|version|ts)：唯一约束下重复投递只会命中已有行，不再触发下游 webhook。
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)

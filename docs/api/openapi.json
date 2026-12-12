@@ -1009,7 +1009,8 @@
           "status": {
             "enum": [
               "delivered",
-              "failed"
+              "failed",
+              "duplicate"
             ],
             "title": "Status",
             "type": "string"

@@ -281,7 +281,7 @@ class PreviewTokenIn(StrictModel):
 
 
 class RevalidateReport(BaseModel):
-    status: Literal["delivered", "failed"]
+    status: Literal["delivered", "failed", "duplicate"]
     response_status: int | None = None
     paths: list[str]
     error: str | None = None

@@ -79,11 +79,18 @@ class RevalidateClient:
             return f"revalidate target rejected: {exc.error_code}"
         return None
 
-    def send(self, paths: list[str], version: int) -> DeliveryOutcome:
+    def send(
+        self,
+        paths: list[str],
+        version: int,
+        *,
+        timestamp: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> DeliveryOutcome:
         rejected = self.check_target()
         if rejected is not None:
             return DeliveryOutcome(ok=False, status_code=None, error=rejected)
-        timestamp = str(int(self._clock()))
+        timestamp = str(int(self._clock())) if timestamp is None else timestamp
         body = self.build_body(paths, version, timestamp)
         nonce = uuid.uuid4().hex
         headers = {
@@ -92,6 +99,8 @@ class RevalidateClient:
             "X-Revalidate-Nonce": nonce,
             "X-Revalidate-Signature": self.signature(body, timestamp=timestamp, nonce=nonce),
         }
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
         try:
             with httpx.Client(transport=self._transport, timeout=self._timeout, follow_redirects=False) as client:
                 response = client.post(self._url, content=body, headers=headers)

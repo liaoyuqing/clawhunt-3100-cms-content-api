@@ -15,6 +15,7 @@ from app.main import create_app
 from app.models import SitePage, SitePageBlock
 from app.preview import verify_preview_token
 from app.security import StaffPrincipal, StubStaffDirectory
+from sqlalchemy.sql.dml import Insert, Update
 
 ORG_ID = uuid.UUID(int=11); SITE_ID = uuid.UUID(int=12); PAGE_ID = uuid.UUID(int=13)
 STAFF_TOKEN = "offline-admin-token"; PREVIEW_KEY = "offline-preview-secret-0001"
@@ -26,6 +27,7 @@ class _Result:
     def scalar_one_or_none(self): return self._scalar
     def scalar_one(self): return self._scalar
     def scalars(self): return self._rows
+    def first(self): return self._rows[0] if self._rows else None
 
 class FakeSession:
     """最小内存仓储：get_page/put_version/set_status 由测试直接调用，SQL 语句按实体分派。"""
@@ -33,6 +35,10 @@ class FakeSession:
         self.page, self.blocks, self.versions = page, list(blocks), {}
         self.added, self.commits = [], 0
     def execute(self, stmt):
+        if isinstance(stmt, Insert):  # 幂等键占位插入：返回新行 id
+            return _Result(rows=[SimpleNamespace(id=uuid.UUID(int=99))])
+        if isinstance(stmt, Update):  # 投递结果回写：内存仓储无需持久化
+            return _Result()
         entity = stmt.column_descriptions[0].get("entity")
         if entity is SitePage:
             return _Result(scalar=self.page)
@@ -126,6 +132,8 @@ def test_ac5_revalidate_gets_path_without_page_id(monkeypatch):
     assert body["version"] == r.json()["page"]["live_version"]
     assert str(PAGE_ID) not in seen["raw"].decode("utf-8")
     ts, nonce = seen["headers"]["X-Revalidate-Timestamp"], seen["headers"]["X-Revalidate-Nonce"]
+    key = seen["headers"]["Idempotency-Key"]
+    assert key == hashlib.sha256(f"{body['path']}|{body['version']}|{body['ts']}".encode()).hexdigest()
     expected = "sha256=" + hmac.new(
         "offline-revalidate-secret-0001".encode(), f"{ts}.{nonce}.".encode() + seen["raw"], hashlib.sha256
     ).hexdigest()
