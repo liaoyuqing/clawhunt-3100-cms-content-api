@@ -144,8 +144,8 @@ def list_pages(
 
 def update_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: PageUpdate, now: datetime) -> SitePage:
   page = get_page(session, staff, page_id, for_update=True)
-  guard_version(page, body.version)
   guard_draft(page, "内容编辑")
+  guard_version(page, body.version)
   if body.slug is not None and body.slug != page.slug:
     taken = session.execute(
         select(SitePage.id).where(
@@ -170,8 +170,8 @@ def update_page(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, bod
 
 def replace_blocks(session: Session, staff: StaffPrincipal, page_id: uuid.UUID, body: BlocksPut, now: datetime) -> SitePage:
     page = get_page(session, staff, page_id, for_update=True)
-    guard_version(page, body.version)
     guard_draft(page, "区块保存")
+    guard_version(page, body.version)
     current = load_blocks(session, page.id)
     before = media_counts(current)
     after: Counter[str] = Counter()

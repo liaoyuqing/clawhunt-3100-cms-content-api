@@ -176,9 +176,9 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 - 每次成功写操作乐观锁号加一（API 字段名仍是 `version`，库里是 `page.lock_version`）；请求体里的
   `version` 与库中不一致返回 `409 VERSION_CONFLICT`，并回传 `current_version`，客户端据此合并后重试。
-- 两类 409 用 `conflict_type` 区分，判定顺序固定为「跨组织 → 权限 → 版本 → 状态」
-  （`app/policy.py::enforce`）：版本不符报 `conflict_type="version"`，版本一致而状态不允许才报
-  `conflict_type="state"`。同一请求同时撞上两类时只报版本冲突，避免把「别人先改了」误判成状态问题。
+- 两类 409 用 `conflict_type` 区分，判定顺序固定为「跨组织 → 权限 → 状态 → 版本」
+  （`app/policy.py::enforce`）：状态不允许报 `conflict_type="state"`，状态合法而版本不符才报
+  `conflict_type="version"`。陈旧版本 + 非法状态同时成立时只报状态冲突，因为当前状态根本不允许该动作。
 - 已发布页面不能直接改内容，必须 `rollback` 到目标版本生成新草稿，再走提交与审核。
 - 线上内容 = `site_page_revision` 里 `live_version` 指向的那一行；`site_page` 只存指针，不存第二份副本（唯一事实来源）。
   `approve` 在一个事务里追加 revision 行并把 `live_version` 指向它，读取线上内容时按 `(page_id, live_version)` 回查该行。

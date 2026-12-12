@@ -109,10 +109,15 @@ def check_transition(action: str, status: str) -> None:
                       {"conflict_type": CONFLICT_STATE, "current_status": status})
 
 def enforce(action: str, status: str, current_version: int, expected_version: int, permissions: Iterable[str]) -> None:
-  """写操作的统一判定顺序：权限 → 版本 → 状态，三类互不掩盖。"""
+  """写操作的统一判定顺序：权限 → 状态 → 版本，三类互不掩盖。
+
+  先判定状态冲突 INVALID_STATE（conflict_type=state），再判定版本冲突
+  VERSION_CONFLICT（conflict_type=version）：陈旧版本 + 非法状态同时成立时，
+  报状态冲突，因为「当前状态根本不允许该动作」与谁先改过无关。
+  """
   check_permission(action, permissions)
-  check_version(current_version, expected_version)
   check_transition(action, status)
+  check_version(current_version, expected_version)
 
 
 def next_status(action: str) -> str:

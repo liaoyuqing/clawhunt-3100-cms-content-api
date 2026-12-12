@@ -232,14 +232,18 @@ def test_offline_selfcheck_script_reports_all_checks_passing():
 
 
 def test_offline_conflict_type_separates_version_and_state():
-    """离线锁死：同一 approve 请求，版本不符报 version，状态不符报 state。"""
+    """离线锁死：先状态后版本——draft + 陈旧版本报 state，in_review + 陈旧版本报 version。"""
     admin = permissions_for(["site.admin"])
     with pytest.raises(PolicyError) as stale:
         enforce("approve", "draft", current_version=7, expected_version=6, permissions=admin)
+    assert stale.value.code == "INVALID_STATE"
+    assert stale.value.as_detail()["conflict_type"] == "state"
+    with pytest.raises(PolicyError) as version:
+        enforce("approve", "in_review", current_version=7, expected_version=6, permissions=admin)
+    assert version.value.code == "VERSION_CONFLICT"
+    assert version.value.as_detail()["conflict_type"] == "version"
     with pytest.raises(PolicyError) as state:
         enforce("approve", "draft", current_version=7, expected_version=7, permissions=admin)
-    assert stale.value.code == "VERSION_CONFLICT"
-    assert stale.value.as_detail()["conflict_type"] == "version"
     assert state.value.code == "INVALID_STATE"
     assert state.value.as_detail()["conflict_type"] == "state"
 

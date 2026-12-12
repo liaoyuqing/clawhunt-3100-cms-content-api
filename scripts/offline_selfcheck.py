@@ -367,10 +367,16 @@ def workflow_preview_window():
 
 
 def workflow_conflict_type():
-    """两类 409 靠 conflict_type 区分，且先版本后状态：版本不符时不暴露状态冲突。"""
+    """两类 409 靠 conflict_type 区分，且先状态后版本：状态不允许时不暴露版本冲突。"""
     admin = permissions_for(["site.admin"])
     try:
         enforce("approve", "draft", current_version=7, expected_version=6, permissions=admin)
+    except PolicyError as exc:
+        assert (exc.code, exc.as_detail()["conflict_type"]) == ("INVALID_STATE", "state")
+    else:
+        raise AssertionError("陈旧版本 + 草稿状态未被拒绝")
+    try:
+        enforce("approve", "in_review", current_version=7, expected_version=6, permissions=admin)
     except PolicyError as exc:
         assert (exc.code, exc.as_detail()["conflict_type"]) == ("VERSION_CONFLICT", "version")
     else:
@@ -402,7 +408,7 @@ def main() -> int:
         ("workflow policy: draft -> in_review -> published -> rollback", workflow_transitions),
         ("workflow policy: illegal transitions -> 409 INVALID_STATE", workflow_illegal_transition),
         ("workflow policy: stale version -> 409 VERSION_CONFLICT", workflow_optimistic_lock),
-        ("workflow policy: 409 conflict_type version vs state, version first", workflow_conflict_type),
+        ("workflow policy: 409 conflict_type state first, then version", workflow_conflict_type),
         ("workflow policy: rollback to unpublished -> 404 REVISION_NOT_FOUND", workflow_rollback_target),
         ("workflow policy: cross-org page -> 404 PAGE_NOT_FOUND", workflow_cross_org),
         ("workflow policy: editor cannot publish, publisher cannot submit", workflow_permissions),

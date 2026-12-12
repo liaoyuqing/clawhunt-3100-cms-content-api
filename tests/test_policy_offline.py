@@ -166,11 +166,12 @@ ALL = policy.permissions_for(["site.admin"])
     [
         ("draft", 7, "INVALID_STATE", "state"),
         ("published", 7, "INVALID_STATE", "state"),
-        ("draft", 6, "VERSION_CONFLICT", "version"),
+        ("draft", 6, "INVALID_STATE", "state"),
         ("in_review", 6, "VERSION_CONFLICT", "version"),
     ],
 )
-def test_enforce_reports_version_before_state(status, expected_version, code, conflict_type):
+def test_enforce_reports_state_before_version(status, expected_version, code, conflict_type):
+    """先状态后版本：draft + 陈旧版本报 state，in_review + 陈旧版本报 version。"""
     with pytest.raises(PolicyError) as excinfo:
         policy.enforce("approve", status, current_version=7, expected_version=expected_version, permissions=ALL)
     assert excinfo.value.status_code == 409

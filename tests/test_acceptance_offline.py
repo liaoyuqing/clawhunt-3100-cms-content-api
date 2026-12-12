@@ -89,6 +89,14 @@ def test_ac4_stale_version_is_409_version():
     assert r.json()["detail"]["code"] == "VERSION_CONFLICT"
     assert r.json()["detail"]["conflict_type"] == "version"
 
+def test_state_wins_over_stale_version_on_draft():
+    """draft + 陈旧 version 同时成立：先判状态，返回 INVALID_STATE 而非 VERSION_CONFLICT。"""
+    client, _ = _client(_page("draft", 5, published_version=0, live_version=None))
+    r = _post(client, f"/api/site-admin/pages/{PAGE_ID}/approve", {"version": 1})
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "INVALID_STATE"
+    assert r.json()["detail"]["conflict_type"] == "state"
+
 def test_ac3_ttl_1800_allowed_1801_rejected():
     client, _ = _client(_page("published", 3))
     too_long = _post(client, f"/api/site-admin/pages/{PAGE_ID}/preview-token", {"ttl_seconds": 1801})
