@@ -48,11 +48,11 @@ class RevalidateClient:
     def url(self) -> str:
         return self._url
 
-    def build_body(self, paths: list[str], page_id: uuid.UUID, version: int) -> bytes:
+    def build_body(self, paths: list[str], version: int, timestamp: str) -> bytes:
+        """只发事件名、公开路径、版本号与时间戳：不带页面内容、不含 site_id/org_id/page_id 等内部主键。"""
         path = paths[0] if paths else ""
         return json.dumps(
-            {"paths": list(paths), "path": path, "slug": path.rsplit("/", 1)[-1],
-             "page_id": str(page_id), "version": int(version)},
+            {"event": "revalidate_page", "path": path, "version": int(version), "ts": int(timestamp)},
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
@@ -79,12 +79,12 @@ class RevalidateClient:
             return f"revalidate target rejected: {exc.error_code}"
         return None
 
-    def send(self, paths: list[str], page_id: uuid.UUID, version: int) -> DeliveryOutcome:
+    def send(self, paths: list[str], version: int) -> DeliveryOutcome:
         rejected = self.check_target()
         if rejected is not None:
             return DeliveryOutcome(ok=False, status_code=None, error=rejected)
-        body = self.build_body(paths, page_id, version)
         timestamp = str(int(self._clock()))
+        body = self.build_body(paths, version, timestamp)
         nonce = uuid.uuid4().hex
         headers = {
             "Content-Type": "application/json",

@@ -152,9 +152,9 @@ def test_offline_revalidate_body_and_signature_header():
         transport=httpx.MockTransport(handler),
         clock=lambda: 1765000000.0,
     )
-    body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
-    assert json.loads(body) == {"paths": ["/pages/pricing"], "path": "/pages/pricing", "slug": "pricing", "page_id": str(PAGE_ID), "version": 7}
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    body = client.build_body([page_public_path("pricing")], 7, "1765000000")
+    assert json.loads(body) == {"event": "revalidate_page", "path": "/pages/pricing", "version": 7, "ts": 1765000000}
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is True and outcome.status_code == 200
     expected = "sha256=" + hmac.new(
         ZELF_CHECK_PHRASE.encode(), f"1765000000.{seen['nonce']}.".encode("ascii") + body, hashlib.sha256
@@ -172,7 +172,7 @@ def test_offline_revalidate_target_swap_is_rejected_without_request():
         transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),
     )
     client._url = "https://10.0.0.5/rebuild"
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and "revalidate target rejected" in outcome.error
     assert seen == []
 
@@ -183,7 +183,7 @@ def test_offline_revalidate_redirect_is_not_followed():
         ZELF_CHECK_PHRASE,
         transport=httpx.MockTransport(lambda request: httpx.Response(302, headers={"Location": "https://evil.invalid/x"})),
     )
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and "redirect" in outcome.error
 
 
@@ -193,7 +193,7 @@ def test_offline_revalidate_server_error_is_not_ok():
         ZELF_CHECK_PHRASE,
         transport=httpx.MockTransport(lambda request: httpx.Response(500)),
     )
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and outcome.status_code == 500
 
 
@@ -202,7 +202,7 @@ def test_offline_revalidate_connection_error_is_not_ok():
         raise httpx.ConnectError("offline")
 
     client = RevalidateClient("https://hooks.example.invalid/rebuild", ZELF_CHECK_PHRASE, transport=httpx.MockTransport(boom))
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and outcome.status_code is None
 
 

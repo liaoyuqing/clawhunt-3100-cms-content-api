@@ -33,7 +33,7 @@ def deliver(
     if page.live_version is None:
         raise api_error(409, "INVALID_STATE", "页面尚未发布，没有可重新生成的线上路径")
     paths = [page_public_path(page.slug)]
-    outcome = client.send(paths, page.id, page.live_version)
+    outcome = client.send(paths, page.live_version)
     session.add(
         SiteRevalidateDelivery(
             org_id=page.org_id,

@@ -23,9 +23,11 @@ def test_publish_notifies_webhook_with_page_path(client, revalidate):
     assert len(revalidate.calls) == 1
     call = revalidate.calls[0]
     assert call["path"] == "/api/revalidate"
-    assert call["json"]["paths"] == ["/pages/membership"]
-    assert call["json"]["page_id"] == page["id"]
+    assert set(call["json"]) == {"event", "path", "version", "ts"}
+    assert call["json"]["event"] == "revalidate_page"
+    assert call["json"]["path"] == "/pages/membership"
     assert call["json"]["version"] == approved["page"]["live_version"]
+    assert page["id"] not in call["raw"].decode("utf-8")
     assert call["headers"]["x-revalidate-signature"] == _signature(call["raw"], call)
     assert approved["revalidate"]["status"] == "delivered"
     assert approved["revalidate"]["response_status"] == 200
@@ -165,7 +167,7 @@ def test_runtime_target_swap_is_blocked_before_any_request(url):
 
     client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
     client._url = url
-    outcome = client.send(["/pages/membership"], _uuid.UUID(int=1), 7)
+    outcome = client.send(["/pages/membership"], 7)
     assert outcome.ok is False and "revalidate target rejected" in outcome.error
     assert seen == []
 
@@ -175,7 +177,7 @@ def test_redirect_response_is_rejected_not_followed():
         return httpx.Response(302, headers={"Location": "https://evil.test/steal"})
 
     client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
-    outcome = client.send(["/pages/membership"], _uuid.UUID(int=1), 7)
+    outcome = client.send(["/pages/membership"], 7)
     assert outcome.ok is False and outcome.status_code == 302
     assert "redirect" in outcome.error
 
@@ -190,7 +192,7 @@ def test_signature_binds_timestamp_and_nonce():
         return httpx.Response(200, json={"revalidated": True})
 
     client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler), clock=lambda: 1765000000.25)
-    assert client.send(["/pages/pricing"], page_id, 9).ok is True
+    assert client.send(["/pages/pricing"], 9).ok is True
     headers = seen["headers"]
     expected = "sha256=" + hmac.new(
         S.REVALIDATE_SECRET.encode(),
@@ -200,7 +202,7 @@ def test_signature_binds_timestamp_and_nonce():
     assert headers["x-revalidate-timestamp"] == "1765000000"
     assert len(headers["x-revalidate-nonce"]) == 32 and int(headers["x-revalidate-nonce"], 16) >= 0
     assert headers["x-revalidate-signature"] == expected
-    body = client.build_body(["/pages/pricing"], page_id, 9)
+    body = client.build_body(["/pages/pricing"], 9, "1765000000")
     assert client.signature(body, timestamp="1765000000", nonce="a" * 32) != client.signature(
         body, timestamp="1765000000", nonce="b" * 32
     )
@@ -214,8 +216,8 @@ def test_nonce_differs_between_two_sends():
         return httpx.Response(200, json={"revalidated": True})
 
     client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler))
-    client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
-    client.send(["/pages/membership"], _uuid.UUID(int=3), 1)
+    client.send(["/pages/membership"], 1)
+    client.send(["/pages/membership"], 1)
     assert len(set(nonces)) == 2
 
 def test_signature_header_is_token68_compatible():
@@ -229,7 +231,7 @@ def test_signature_header_is_token68_compatible():
 
     page_id = _uuid.UUID(int=7)
     client = RevalidateClient(S.REVALIDATE_URL, S.REVALIDATE_SECRET, transport=httpx.MockTransport(handler), clock=lambda: 1765000000.5)
-    assert client.send(["/pages/faq"], page_id, 3).ok is True
+    assert client.send(["/pages/faq"], 3).ok is True
     value = seen["value"]
     assert re.fullmatch(r"sha256=[0-9a-f]{64}", value)
     assert len(value) == 71

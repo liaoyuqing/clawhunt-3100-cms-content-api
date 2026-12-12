@@ -92,7 +92,7 @@ class RevalidateRecorder:
 
     @property
     def paths(self) -> list[list[str]]:
-        return [call["json"]["paths"] for call in self.calls]
+        return [[call["json"]["path"]] for call in self.calls]
 
 
 def create_media(

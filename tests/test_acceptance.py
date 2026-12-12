@@ -29,9 +29,10 @@ def test_revalidate_once(client, monkeypatch):
     page = S.publish_page(client, S.create_page(client))["page"]
     body = json.loads(captured["body"])
     assert captured["url"] == client.app.state.revalidate_client.url
-    assert body["paths"] == ["/pages/membership"]
-    assert body["path"] == "/pages/membership" and body["slug"] == "membership"
-    assert body["page_id"] == page["id"] and body["version"] == page["live_version"]
+    assert set(body) == {"event", "path", "version", "ts"}
+    assert body["event"] == "revalidate_page" and body["path"] == "/pages/membership"
+    assert body["version"] == page["live_version"]
+    assert page["id"] not in captured["body"].decode("utf-8")
     headers = captured["headers"]
     ts = headers["X-Revalidate-Timestamp"]
     nonce = headers["X-Revalidate-Nonce"]

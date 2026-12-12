@@ -246,12 +246,12 @@ def revalidate_body_and_header():
         transport=httpx.MockTransport(handler),
         clock=lambda: 1765000000.0,
     )
-    body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
-    assert json.loads(body) == {"paths": ["/pages/pricing"], "path": "/pages/pricing", "slug": "pricing", "page_id": str(PAGE_ID), "version": 7}
+    body = client.build_body([page_public_path("pricing")], 7, "1765000000")
+    assert json.loads(body) == {"event": "revalidate_page", "path": "/pages/pricing", "version": 7, "ts": 1765000000}
     assert client.signature(body, timestamp="1765000000", nonce="a" * 32) != client.signature(
         body, timestamp="1765000000", nonce="b" * 32
     )
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok and outcome.status_code == 200
     assert seen["body"] == body and seen["timestamp"] == "1765000000"
     expected = "sha256=" + hmac.new(
@@ -270,7 +270,7 @@ def revalidate_target_rejected():
     )
     for target in ("http://hooks.example.invalid/rebuild", "https://169.254.169.254/rebuild"):
         client._url = target
-        outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+        outcome = client.send(["/pages/pricing"], 7)
         assert outcome.ok is False and "revalidate target rejected" in outcome.error, outcome
     assert seen == []
 
@@ -281,7 +281,7 @@ def revalidate_redirect_rejected():
         ZELF_CHECK_PHRASE,
         transport=httpx.MockTransport(lambda request: httpx.Response(307, headers={"Location": "https://evil.invalid/x"})),
     )
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and outcome.status_code == 307 and "redirect" in outcome.error
 
 
@@ -291,7 +291,7 @@ def revalidate_failure():
         ZELF_CHECK_PHRASE,
         transport=httpx.MockTransport(lambda request: httpx.Response(500)),
     )
-    outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
+    outcome = client.send(["/pages/pricing"], 7)
     assert outcome.ok is False and outcome.status_code == 500
 
 

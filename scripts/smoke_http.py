@@ -288,9 +288,9 @@ def main() -> int:
         check(
             "webhook received page path",
             len(WebhookReceiver.calls) == 1
-            and WebhookReceiver.calls[0]["body"]["paths"] == ["/pages/membership"]
+            and WebhookReceiver.calls[0]["body"]["path"] == "/pages/membership"
             and WebhookReceiver.calls[0]["signature_ok"],
-            f"paths={WebhookReceiver.calls[0]['body']['paths']} signature_ok={WebhookReceiver.calls[0]['signature_ok']}",
+            f"path={WebhookReceiver.calls[0]['body']['path']} signature_ok={WebhookReceiver.calls[0]['signature_ok']}",
         )
         check(
             "webhook carries timestamp and nonce bound into signature",
@@ -356,7 +356,7 @@ def main() -> int:
             "republish triggers webhook again",
             republished.status_code == 200
             and len(WebhookReceiver.calls) == 2
-            and WebhookReceiver.calls[1]["body"]["paths"] == ["/pages/membership"],
+            and WebhookReceiver.calls[1]["body"]["path"] == "/pages/membership",
             f"calls={len(WebhookReceiver.calls)}",
         )
 

@@ -28,7 +28,7 @@ app/
 migrations/             Alembic 迁移
 scripts/export_openapi.py  导出 OpenAPI 文档到 docs/api/openapi.json
 scripts/smoke_http.py      端到端冒烟：自建一次性 schema + alembic upgrade head + uvicorn + 本地 webhook 接收器，15 项断言
-tests/                 pytest 套件（自建一次性 schema；test_acceptance.py 为 5 条验收快速回归）
+tests/                 pytest 套件（自建一次性 schema；test_acceptance.py 为 5 条验收快速回归，test_acceptance_offline.py 为 4 条完全离线验收）
 ```
 
 ## 环境变量
@@ -129,7 +129,7 @@ OFFLINE_SELFCHECK_EXIT=0
    预期：`Running upgrade  -> 0001_content_management ...`，退出码 0。测试套件与冒烟脚本也会各自对一次性 schema
    再跑一次 `alembic upgrade head`，所以这一步可重复执行、幂等。
 4. 跑测试：`python -m pytest -q`
-  预期：全绿（进度行 `[100%]`，当前 253 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
+  预期：全绿（进度行 `[100%]`，当前 259 条），退出码 0。测试自己建一次性 schema（`cms_ci_<8位十六进制>`）并在结束时
   经 `scripts/schema_guard.py` 三道断言（schema 白名单 `^cms_ci_[0-9a-f]{8}$`、`current_database()` 与连接串库名一致、
   `current_schema()` 与目标一致）后执行**单条 `DROP SCHEMA ... CASCADE`**；任一断言失败立即抛错且不执行 DROP，
   public schema 与默认库表不受影响。
@@ -217,7 +217,7 @@ draft/published --archive--> archived   （published 归档时一并下线）
 读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
 内容只取当前 `published_version` 指向的已发布快照；令牌不绑定 version，页面重新发布后旧令牌仍读最新已发布内容，直到 exp；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
-同一令牌在 TTL 内可重复读取（只读、单页、绑定 org），不因单次使用失效；重放窗口 ≤30 分钟、对象仅为已发布版本，故不做一次性消费。端点另有 DB 级分钟限流：`preview_access(page_id, minute_bucket, hits)` 原子 UPSERT，同一页面每分钟 >60 次返回 `429 PREVIEW_RATE_LIMITED`。
+同一令牌在 TTL 内可重复读取（只读、单页、绑定 org），不因单次使用失效；重放窗口 ≤30 分钟、对象仅为已发布版本，故不做一次性消费。限流边界：`INSERT ... ON CONFLICT DO UPDATE ... RETURNING hits` 在单行上原子，并发不丢计数；键为固定分钟窗口，跨边界突发最多放宽到 2 倍（相邻两桶各 60 次），已知且接受，不做滑动窗口。端点另有 DB 级分钟限流：`preview_access(page_id, minute_bucket, hits)` 原子 UPSERT，同一页面每分钟 >60 次返回 `429 PREVIEW_RATE_LIMITED`。
 因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
 同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），本身不落库、不写日志。
 签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_SECRET_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
@@ -266,7 +266,7 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
 
 ## 发布后重新生成
 
-`approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体 `{paths, page_id, version}`，`paths` 为受影响页面路径（`/pages/{slug}`）。
+`approve` 成功后向 `SITE_REVALIDATE_URL` 发 `POST`，请求体只有 `{event, path, version, ts}` 四个键：`event` 固定 `revalidate_page`，`path` 是受影响页面路径（`/pages/{slug}`），`version` 是已发布版本号，`ts` 是签名用的 UTC 秒。**不带页面内容，也不带 site_id/org_id/page_id 等内部主键**。
 
 出站安全边界（防 SSRF / 开放重定向 / 重放）：
 
@@ -322,10 +322,10 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
 签名原文 `f"{timestamp}.{nonce}.".encode("ascii") + body`，摘要 `hmac.new(secret, 原文, sha256).hexdigest()`。
 
 真实示例（secret `revalidate-secret-0001`、timestamp `1765000000`、nonce `0123456789abcdef0123456789abcdef`、
-body `{"paths":["/pages/membership"],"page_id":"00000000-0000-0000-0000-000000000007","version":3}`）：
+body `{"event":"revalidate_page","path":"/pages/membership","version":3,"ts":1765000000}`）：
 
 ```text
-sha256=25e45ad8eb7c04253590fb43fe228d1a6d4e153450869f8321d0831d064c557a
+sha256=56745dbc90b5d5c1ec849bd02b74c297396be6d322d8229f44a9f95d8045f7ea
 ```
 
 服务端校验伪代码：
@@ -379,6 +379,14 @@ python -m pytest -q
 且清理目标必须匹配 `^cms_ci_[0-9a-f]{8}$`，否则 `tests/test_policy_offline.py::test_cleanup_guard_*` 与运行时守卫都会拒绝。
 覆盖五条验收条款、状态机、区块校验、权限与 webhook 失败重试；其中预览令牌的有效期边界（1799/1800 放行、1801 拒绝）
 与 5 秒超前容差、revalidate 的 nonce 一次性消费与 5 秒时间戳容差均有独立用例。
+
+完全离线的验收回归（不连数据库、不出网，用 `dependency_overrides` 注入内存 FakeSession）：
+
+```bash
+python -m pytest -q tests/test_acceptance_offline.py
+```
+
+预期：`4 passed`，退出码 0。四个用例分别覆盖 draft 直接 approve 的 409、陈旧 version 的 409、TTL 1800/1801 边界、以及发布后 webhook 收到 `{event,path,version,ts}` 且签名可复算。
 
 与 version / revision 语义直接相关的用例：
 
