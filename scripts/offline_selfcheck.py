@@ -64,7 +64,6 @@ def sign(ttl=1799):
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
         org_id=ORG_ID,
-        version=3,
         issued_at=ISSUED_AT,
         ttl_seconds=ttl,
     )
@@ -73,9 +72,8 @@ def sign(ttl=1799):
 def roundtrip():
     token, expires_at = sign(1799)
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert claims.page_id == PAGE_ID and claims.version == 3
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
-    assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+    assert claims.page_id == PAGE_ID
+    assert claims.exp == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
 
 
 def expired():
@@ -118,10 +116,10 @@ def too_long_forged():
     # 绕过签发端：手写 iat/exp 的 payload，直接用真实密钥签名，验证端只做时长闸门。
     # 1800 秒（30 分钟整）允许；1801 秒起才拒（> 30 分钟）。
     payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID),
-               "ver": 1, "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1800}
+               "iat": int(ISSUED_AT.timestamp()), "exp": int(ISSUED_AT.timestamp()) + 1800}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
+    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).page_id == PAGE_ID
     payload["exp"] = int(ISSUED_AT.timestamp()) + 1801
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -135,17 +133,17 @@ def too_long_forged():
 
 def old_iat_still_valid():
     # 只由 exp 决定有效期：iat 落后 600 秒不拒，剩余寿命 = exp - now = 300 秒
-    payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1,
+    payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), 
                "iat": int(ISSUED_AT.timestamp()) - 600, "exp": int(ISSUED_AT.timestamp()) + 300}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     claims = verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
-    assert claims.expires_at - ISSUED_AT == timedelta(seconds=300)
+    assert claims.exp - ISSUED_AT == timedelta(seconds=300)
 
 
 def future_iat():
     # 第 4 道判定：iat 超前容差只有 5 秒；iat = now+6 立即拒，iat = now+5 在容差内放行。
-    payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1,
+    payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), 
                "iat": int(ISSUED_AT.timestamp()) + 6, "exp": int(ISSUED_AT.timestamp()) + 6 + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -159,7 +157,7 @@ def future_iat():
     payload["exp"] = int(ISSUED_AT.timestamp()) + 5 + 1799
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
-    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).version == 1
+    assert verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT).page_id == PAGE_ID
 
 
 def skew_within_tolerance():
@@ -168,12 +166,11 @@ def skew_within_tolerance():
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
         org_id=ORG_ID,
-        version=1,
         issued_at=ISSUED_AT - timedelta(seconds=120),
         ttl_seconds=1799,
     )
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
+    assert claims.exp == datetime.fromtimestamp(math.ceil((ISSUED_AT - timedelta(seconds=120)).timestamp()) + 1799, tz=timezone.utc)
 
 
 def exp_is_ceil():
@@ -183,21 +180,19 @@ def exp_is_ceil():
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
         org_id=ORG_ID,
-        version=3,
         issued_at=ISSUED_AT_FRACTIONAL,
         ttl_seconds=1799,
     )
     verifier_claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT_FRACTIONAL)
-    assert (verifier_claims.expires_at - verifier_claims.issued_at).total_seconds() == 1799
-    assert verifier_claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+    assert verifier_claims.exp == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
     issued_epoch = math.ceil(ISSUED_AT_FRACTIONAL.timestamp())
     payload = {"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID),
-               "ver": 1, "iat": issued_epoch, "exp": issued_epoch + 1799}
+               "iat": issued_epoch, "exp": issued_epoch + 1799}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     truncated = f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}"
     # 1800 秒窗口放行；1801 秒窗口被 401 拦下（闸门语义 = 编码窗口 > 30 分钟才拒）
-    assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_AT_FRACTIONAL).version == 1
+    assert verify_preview_token(ZELF_CHECK_PHRASE, truncated, now=ISSUED_AT_FRACTIONAL).page_id == PAGE_ID
     payload["exp"] = issued_epoch + 1801
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _sign(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -208,12 +203,12 @@ def exp_is_ceil():
     else:
         raise AssertionError("ceil 后的 1801 秒令牌未被拦下")
     sign_preview_token(
-        ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, version=3,
+        ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, 
         issued_at=ISSUED_AT_FRACTIONAL, ttl_seconds=1800,
     )
     try:
         sign_preview_token(
-            ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, version=3,
+            ZELF_CHECK_PHRASE, page_id=PAGE_ID, org_id=ORG_ID, 
             issued_at=ISSUED_AT_FRACTIONAL, ttl_seconds=1801,
         )
     except PreviewTokenError as exc:
@@ -252,7 +247,7 @@ def revalidate_body_and_header():
         clock=lambda: 1765000000.0,
     )
     body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
-    assert json.loads(body) == {"paths": ["/pages/pricing"], "page_id": str(PAGE_ID), "version": 7}
+    assert json.loads(body) == {"paths": ["/pages/pricing"], "path": "/pages/pricing", "slug": "pricing", "page_id": str(PAGE_ID), "version": 7}
     assert client.signature(body, timestamp="1765000000", nonce="a" * 32) != client.signature(
         body, timestamp="1765000000", nonce="b" * 32
     )

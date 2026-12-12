@@ -49,8 +49,10 @@ class RevalidateClient:
         return self._url
 
     def build_body(self, paths: list[str], page_id: uuid.UUID, version: int) -> bytes:
+        path = paths[0] if paths else ""
         return json.dumps(
-            {"paths": list(paths), "page_id": str(page_id), "version": int(version)},
+            {"paths": list(paths), "path": path, "slug": path.rsplit("/", 1)[-1],
+             "page_id": str(page_id), "version": int(version)},
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")

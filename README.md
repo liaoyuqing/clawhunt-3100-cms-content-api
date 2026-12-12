@@ -211,13 +211,13 @@ draft/published --archive--> archived   （published 归档时一并下线）
 
 ## 预览令牌
 
-格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 8 个字段：
-`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`ver`（签发时页面的 published_version，端点据此拒绝已翻篇的旧预览）、`iat`、`exp`、`kid`（密钥 id）。
+格式为 `v1.` 前缀加两段 base64url（依次是 payload 与 HMAC-SHA256 签名），payload 为 JSON，含 7 个字段：
+`v`（协议版本）、`pid`（页面 id）、`org`（页面归属组织，签发时写入并签名）、`iat`、`exp`、`kid`（密钥 id）。
 `site_id` 不写入令牌，需要时由服务端从页面记录取（`app/api/public.py::read_preview_page` 用 `page.site_id` 组装响应）。
-读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope、`ver` 与已发布版本一致；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
+读取路由是**纯令牌鉴权**：不要求员工会话，只校验 HMAC 签名、不超过 1800 秒的有效期、`page_id` scope；令牌只经 `X-Preview-Token` 请求头传入，**不放进 URL**，避免 Referer 与访问日志泄漏；
 SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS NULL`，命中不到一律 404。
-内容只取 `published_version` 指向的已发布快照；令牌的 `ver` 必须等于当前 `page.published_version`，页面重新发布后旧令牌 401 `PREVIEW_TOKEN_SCOPE_MISMATCH`；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
-同一令牌在 TTL 内可重复读取（只读、单页、绑定 org），不因单次使用失效；重放窗口 ≤30 分钟、对象仅为已发布版本，故不做一次性消费；若需更强约束可加 IP/速率限制（未实现，明示）。
+内容只取当前 `published_version` 指向的已发布快照；令牌不绑定 version，页面重新发布后旧令牌仍读最新已发布内容，直到 exp；草稿/送审稿即使签发令牌也返回 `404 PAGE_NOT_PUBLISHED`，不泄露未发布内容。
+同一令牌在 TTL 内可重复读取（只读、单页、绑定 org），不因单次使用失效；重放窗口 ≤30 分钟、对象仅为已发布版本，故不做一次性消费。端点另有 DB 级分钟限流：`preview_access(page_id, minute_bucket, hits)` 原子 UPSERT，同一页面每分钟 >60 次返回 `429 PREVIEW_RATE_LIMITED`。
 因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
 同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），本身不落库、不写日志。
 签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_SECRET_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
@@ -355,6 +355,7 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 404 | `REVISION_NOT_FOUND` | rollback 的目标 version 不是已发布版本（`detail.version` + `detail.published_versions`） |
 | 409 | `VERSION_CONFLICT` | 乐观锁冲突（`detail.conflict_type="version"`）：请求体 `version` 与当前版本不一致，附 `current_version`、`expected_version` |
 | 409 | `INVALID_STATE` | 状态机冲突（`detail.conflict_type="state"`）：版本一致但当前状态不允许该操作，如对 draft 直接 approve、重复重新生成，附 `current_status` |
+| 429 | `PREVIEW_RATE_LIMITED` | 同一页面本分钟预览超过 60 次（DB 级限流，按页聚合，与令牌无关） |
 | 409 | `SLUG_TAKEN` | 同站点内 slug 已被占用 |
 | 422 | `MEDIA_NOT_FOUND` | 区块引用的素材不存在或不属于该站点 |
 | 422 | `VALIDATION_ERROR` | 请求体字段不合法（`detail.errors`） |

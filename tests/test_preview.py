@@ -291,7 +291,7 @@ def test_preview_payload_binds_org_and_response_still_has_site(client):
     page = _published(client)
     token = _issue(client, page).json()["token"]
     payload = json.loads(_b64url_decode(token.split(".")[1]))
-    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid"}
+    assert set(payload) == {"v", "pid", "org", "iat", "exp", "kid"}
     assert payload["kid"] == "v1"
     assert payload["org"] == str(S.ORG_ID) and "sid" not in payload
     preview = _preview(client, page['id'], token)
@@ -303,7 +303,7 @@ def test_payload_without_page_id_is_rejected(client, clock):
     """第 6 道：payload 缺 pid 不能被当成「任意页面可读」，一律 401。"""
     page = S.create_page(client)
     now = clock()
-    payload = {"v": 1, "org": str(S.ORG_ID), "ver": 1,
+    payload = {"v": 1, "org": str(S.ORG_ID),
                "iat": int(now.timestamp()), "exp": int(now.timestamp()) + 600}
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
@@ -325,24 +325,23 @@ def test_tampered_page_id_in_payload_is_rejected(client):
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_INVALID"
 
 
-def test_scope_binding_survives_rollback_and_publish(client):
-    page = _published(client, blocks=[S.hero_block("线上首屏")])
-    other = S.create_page(client, slug="pricing", title="会员价格")
+def test_token_survives_republish_and_reads_latest(client):
+    """安全：令牌不绑 version；发布新版本后旧令牌仍读到最新已发布内容，直到 exp。"""
+    page = _published(client, blocks=[S.hero_block("旧版首屏")])
     token = _issue(client, page).json()["token"]
-    live_version = page.get("live_version", page["version"])
+
     rolled = client.post(
-        f"/api/site-admin/pages/{page['id']}/rollback/{live_version}",
+        f"/api/site-admin/pages/{page['id']}/rollback/{page['live_version']}",
         json={"version": page["version"]},
         headers=S.auth(S.ADMIN),
-    )
-    assert rolled.status_code == 200, rolled.text
-    token2 = _issue(client, rolled.json()).json()["token"]
-    assert _preview(client, page['id'], token2).status_code == 200
-    assert _preview(client, other['id'], token2).status_code == 401
-    again = S.approve_page(client, S.submit_page(client, rolled.json()))["page"]
-    assert again["version"] > page["version"]
-    token3 = _issue(client, again).json()["token"]
-    assert _preview(client, page['id'], token3).status_code == 200
+    ).json()
+    rolled = S.put_blocks(client, rolled, [S.hero_block("新版首屏")]).json()
+    again = S.approve_page(client, S.submit_page(client, rolled))["page"]
+    assert again["published_version"] > page["published_version"]
+
+    preview = _preview(client, page['id'], token)
+    assert preview.status_code == 200
+    assert preview.json()["blocks"][0]["payload"]["heading"] == "新版首屏"
 
 
 def test_preview_token_signed_with_another_secret_is_invalid(client, clock, settings):
@@ -351,7 +350,6 @@ def test_preview_token_signed_with_another_secret_is_invalid(client, clock, sett
         "another-secret-value-0002",
         page_id=page["id"],
         org_id=S.ORG_ID,
-        version=page["published_version"],
         issued_at=clock(),
         ttl_seconds=1799,
     )
@@ -366,7 +364,6 @@ def _forge_token(page, issued_at, ttl_seconds):
         "v": 1,
         "pid": str(page["id"]),
         "org": str(S.ORG_ID),
-        "ver": int(page.get("published_version", page["version"])),
         "iat": int(issued_at.timestamp()),
         "exp": int((issued_at + timedelta(seconds=ttl_seconds)).timestamp()),
         "kid": "v1",
@@ -409,14 +406,13 @@ def test_fractional_issued_at_with_1799_seconds_passes_its_own_gate(client, cloc
         S.PREVIEW_SECRET,
         page_id=uuid.UUID(page["id"]),
         org_id=S.ORG_ID,
-        version=page["published_version"],
         issued_at=fractional,
         ttl_seconds=1799,
     )
     payload = json.loads(_b64url_decode(token.split(".")[1]))
     assert payload["exp"] - payload["iat"] == 1799
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=truth)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
+    assert (claims.exp - datetime.fromtimestamp(payload["iat"], tz=timezone.utc)).total_seconds() == 1799
     preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
@@ -428,7 +424,7 @@ def test_token_with_old_iat_but_unexpired_is_accepted(client, clock):
     now = clock()
     token = _forge_token(page, now - timedelta(seconds=900), 1799)
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=now)
-    assert claims.expires_at - now == timedelta(seconds=899)
+    assert claims.exp - now == timedelta(seconds=899)
     preview = _preview(client, page['id'], token)
     assert preview.status_code == 200
     assert preview.json()["page_id"] == page["id"]
@@ -444,7 +440,7 @@ def test_token_with_future_iat_is_rejected(client, clock):
     assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_NOT_YET_VALID"
     inside = _forge_token(page, now + timedelta(seconds=5), 1799)
     claims = verify_preview_token(S.PREVIEW_SECRET, inside, now=now)
-    assert claims.issued_at - now == timedelta(seconds=5)
+    assert claims.exp - now == timedelta(seconds=1804)
 
 
 def test_token_exactly_at_expiry_is_rejected(client, clock):
@@ -473,7 +469,6 @@ def test_preview_ttl_over_thirty_minutes_is_rejected_at_signing(ttl_seconds):
     kwargs = dict(
         page_id=uuid.uuid4(),
         org_id=S.ORG_ID,
-        version=1,
         issued_at=datetime(2026, 1, 1, 0, 0, 0, 500000, tzinfo=timezone.utc),
     )
     with pytest.raises(PreviewTokenError) as excinfo:
@@ -490,7 +485,6 @@ def test_encoded_window_never_exceeds_1800(ttl_seconds):
         S.PREVIEW_SECRET,
         page_id=uuid.uuid4(),
         org_id=S.ORG_ID,
-        version=1,
         issued_at=issued_at,
         ttl_seconds=ttl_seconds,
     )
@@ -499,7 +493,7 @@ def test_encoded_window_never_exceeds_1800(ttl_seconds):
     assert payload["exp"] - payload["iat"] == math.floor(ttl_seconds)
     assert payload["exp"] - payload["iat"] <= 1800
     claims = verify_preview_token(S.PREVIEW_SECRET, token, now=issued_at)
-    assert (claims.expires_at - claims.issued_at).total_seconds() <= 1800
+    assert claims.exp == datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
 
 
 def test_exp_window_equal_to_1800_is_accepted_and_1801_rejected():
@@ -509,14 +503,14 @@ def test_exp_window_equal_to_1800_is_accepted_and_1801_rejected():
 
     def forge(exp: int) -> str:
         payload = {"v": 1, "pid": str(page_id), "org": str(S.ORG_ID),
-                   "ver": 1, "iat": int(issued_at.timestamp()), "exp": exp}
+                   "iat": int(issued_at.timestamp()), "exp": exp}
         body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
         signature = _sign(S.PREVIEW_SECRET, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
         return f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}"
 
     issued_epoch = int(issued_at.timestamp())
     claims = verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1800), now=issued_at)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
+    assert (claims.exp - issued_at).total_seconds() == 1800
     with pytest.raises(PreviewTokenError) as too_long:
         verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1801), now=issued_at)
     assert too_long.value.code == "PREVIEW_TTL_TOO_LONG"
@@ -538,7 +532,7 @@ def test_preview_page_is_tenant_scoped_by_token(client, clock):
     """安全：同 page、不同 org 的合法令牌仅 404（org 取自签名载荷）。"""
     page = S.create_page(client)
     token, _ = sign_preview_token(S.PREVIEW_SECRET, page_id=uuid.UUID(page["id"]),
-        org_id=S.OTHER_ORG_ID, version=1, issued_at=clock(), ttl_seconds=1799)
+        org_id=S.OTHER_ORG_ID, issued_at=clock(), ttl_seconds=1799)
     preview = _preview(client, page['id'], token)
     assert preview.status_code == 404 and preview.json()["detail"]["code"] == "PAGE_NOT_FOUND"
 
@@ -580,7 +574,7 @@ def test_unknown_kid_is_401_not_500(client, clock):
     page = _published(client)
     token, _ = sign_preview_token(
         S.PREVIEW_SECRET, page_id=uuid.UUID(page["id"]), org_id=uuid.UUID(page["org_id"]),
-        version=page["published_version"], issued_at=clock(), kid="ghost",
+        issued_at=clock(), kid="ghost",
     )
     response = _preview(client, page["id"], token)
     assert response.status_code == 401
@@ -600,8 +594,35 @@ def test_preview_key_rotation_uses_active_kid(client):
     old, _ = sign_preview_token(
         "old-secret-old-secret-old-secret",
         page_id=uuid.UUID(page["id"]), org_id=uuid.UUID(page["org_id"]),
-        version=page["published_version"], issued_at=datetime.now(timezone.utc),
+        issued_at=datetime.now(timezone.utc),
     )
     rejected = _preview(client, page['id'], old)
     assert rejected.status_code == 401
     assert rejected.json()["detail"]["code"] == "PREVIEW_SECRET_UNKNOWN"
+
+
+def test_exp_over_1800_is_rejected(clock):
+    """AC3：exp-iat=1805 的令牌校验端 401 TTL_TOO_LONG；签发 1801→400，1800→200。"""
+    page = {"id": uuid.uuid4(), "org_id": S.ORG_ID}
+    token = _forge_token(page, clock(), 1805)
+    with pytest.raises(PreviewTokenError) as too_long:
+        verify_preview_token(S.PREVIEW_SECRET, token, now=clock(), page_id=page["id"])
+    assert (too_long.value.status_code, too_long.value.code) == (401, "PREVIEW_TTL_TOO_LONG")
+
+    with pytest.raises(PreviewTokenError) as signing:
+        sign_preview_token(S.PREVIEW_SECRET, page_id=page["id"], org_id=S.ORG_ID, issued_at=clock(), ttl_seconds=1801)
+    assert (signing.value.status_code, signing.value.code) == (400, "PREVIEW_TTL_TOO_LONG")
+
+    ok, _ = sign_preview_token(S.PREVIEW_SECRET, page_id=page["id"], org_id=S.ORG_ID, issued_at=clock(), ttl_seconds=1800)
+    assert verify_preview_token(S.PREVIEW_SECRET, ok, now=clock()).page_id == page["id"]
+
+
+def test_preview_rate_limit_is_60_per_page_minute(client):
+    """DB 限流以页面为键；同一分钟第 61 次 GET 返回 429。"""
+    page = _published(client)
+    token = _issue(client, page).json()["token"]
+    for _ in range(60):
+        assert _preview(client, page["id"], token).status_code == 200
+    limited = _preview(client, page["id"], token)
+    assert limited.status_code == 429
+    assert limited.json()["detail"]["code"] == "PREVIEW_RATE_LIMITED"

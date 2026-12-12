@@ -117,6 +117,18 @@ class SiteMedia(BusinessMixin, Base):
     usage_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class PreviewAccess(Base):
+    """预览端点分钟级限流：以 page_id + minute_bucket 为键，hits 原子累加。"""
+
+    __tablename__ = "preview_access"
+
+    page_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("site_page.id", ondelete="CASCADE"), primary_key=True
+    )
+    minute_bucket: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    hits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
 class SiteRevalidateDelivery(BusinessMixin, Base):
     __tablename__ = "site_revalidate_delivery"
 

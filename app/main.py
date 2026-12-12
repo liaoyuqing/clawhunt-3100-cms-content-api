@@ -36,41 +36,12 @@ def _validation_items(exc: RequestValidationError) -> list[dict]:
     return items
 
 
-def create_app(
-    settings: Settings | None = None,
-    *,
-    staff_directory: StaffDirectory | None = None,
-    clock=None,
-    revalidate_transport: httpx.BaseTransport | None = None,
-) -> FastAPI:
-    # 启动即校验：secret 只从环境变量读取，缺失/空白/占位值直接 RuntimeError，绝不使用默认密钥。
-    settings = settings or get_settings()
-    engine = build_engine(settings)
-    app = FastAPI(title="会员空间平台 · 官网内容管理接口", version="1.0.0", description=DESCRIPTION)
-    app.state.settings = settings
-    app.state.engine = engine
-    app.state.session_factory = build_session_factory(engine)
-    app.state.staff_directory = staff_directory or StubStaffDirectory.from_json(settings.staff_stub_json)
-    app.state.clock = clock or utc_now
-    app.state.revalidate_client = RevalidateClient(
-        settings.site_revalidate_url,
-        settings.site_revalidate_secret,
-        timeout=settings.revalidate_timeout_seconds,
-        transport=revalidate_transport,
-    )
-    include_routers(app)
-
+def _install_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
             status_code=422,
-            content={
-                "detail": {
-                    "code": "VALIDATION_ERROR",
-                    "message": "请求体校验失败",
-                    "errors": _validation_items(exc),
-                }
-            },
+            content={"detail": {"code": "VALIDATION_ERROR", "message": "请求体校验失败", "errors": _validation_items(exc)}},
         )
 
     @app.get("/healthz", tags=["ops"])
@@ -79,6 +50,19 @@ def create_app(
 
     @app.on_event("shutdown")
     def dispose_engine() -> None:
-        engine.dispose()
+        app.state.engine.dispose()
 
+
+def create_app(settings: Settings | None = None, *, staff_directory: StaffDirectory | None = None, clock=None, revalidate_transport: httpx.BaseTransport | None = None) -> FastAPI:
+    settings = settings or get_settings()  # 启动即校验：缺失/占位密钥直接 RuntimeError
+    engine = build_engine(settings)
+    app = FastAPI(title="会员空间平台 · 官网内容管理接口", version="1.0.0", description=DESCRIPTION)
+    app.state.settings = settings
+    app.state.engine = engine
+    app.state.session_factory = build_session_factory(engine)
+    app.state.staff_directory = staff_directory or StubStaffDirectory.from_json(settings.staff_stub_json)
+    app.state.clock = clock or utc_now
+    app.state.revalidate_client = RevalidateClient(settings.site_revalidate_url, settings.site_revalidate_secret, timeout=settings.revalidate_timeout_seconds, transport=revalidate_transport)
+    include_routers(app)
+    _install_handlers(app)
     return app

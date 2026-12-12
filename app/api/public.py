@@ -16,6 +16,7 @@ from ..preview import PreviewTokenError, verify_preview_token
 from ..schemas import LivePageOut, PreviewPageOut, SnapshotBlockOut
 from ..services import pages as page_service
 from ..services import workflow
+from ..services.preview_limit import PREVIEW_RATE_LIMIT, consume_preview_access
 from .deps import get_clock, get_session
 
 router = APIRouter(tags=["public"])
@@ -76,8 +77,8 @@ def read_preview_page(
         raise api_error(404, "PAGE_NOT_FOUND", "页面不存在")
     if page.published_version <= 0:
         raise api_error(404, "PAGE_NOT_PUBLISHED", "页面尚未发布，没有可预览的线上版本")
-    if claims.version != page.published_version:
-        raise api_error(401, "PREVIEW_TOKEN_SCOPE_MISMATCH", "预览令牌绑定的已发布版本已变更")
+    if consume_preview_access(session, page.id, clock()) > PREVIEW_RATE_LIMIT:
+        raise api_error(429, "PREVIEW_RATE_LIMITED", "该页面本分钟预览次数超限")
     snapshot = workflow.published_content(session, page)
     return PreviewPageOut(
         page_id=page.id,

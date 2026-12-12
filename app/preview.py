@@ -61,10 +61,9 @@ def parse_ttl_seconds(raw: object) -> Decimal:
 class PreviewClaims:
     page_id: uuid.UUID
     org_id: uuid.UUID
-    version: int
-    issued_at: datetime
-    expires_at: datetime
+    exp: datetime
     kid: str = "v1"
+    scope: str = "preview:page"
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -84,15 +83,14 @@ def sign_preview_token(
   *,
   page_id: uuid.UUID,
   org_id: uuid.UUID,
-  version: int,
   issued_at: datetime,
   ttl_seconds: object = DEFAULT_TTL_SECONDS,
   kid: str = "v1",
 ) -> tuple[str, datetime]:
   """签发只读单页的预览令牌，返回 (token, 过期时间)；有效期支持小数秒，exp = iat + ttl。
 
-  载荷含 v/pid/org/ver/iat/exp：org 是页面归属组织，签名保护、不可篡改；端点据此在 SQL 里
-  做租户过滤，因此令牌持有者（外部评审/客户）无需员工会话，也读不到其它组织的页面。
+  载荷含 v/pid/org/iat/exp/kid：org 是页面归属组织，签名保护、不可篡改；端点据此在 SQL 里
+  做租户过滤。令牌不绑定版本，重发后同一令牌仍读到最新已发布版本。
   不写 site_id：需要时由服务端从页面记录取（app/api/public.py:read_preview_page）。
   """
   ttl = parse_ttl_seconds(ttl_seconds)
@@ -101,7 +99,6 @@ def sign_preview_token(
     "v": 1,
     "pid": str(page_id),
     "org": str(org_id),
-    "ver": int(version),
     "kid": str(kid),
     # iat 向上取整、exp = iat + floor(ttl)：编码窗口 = floor(ttl) <= 1800，1800 秒整允许。
     # 若 exp 也向上取整，fractional ttl（如 1799.99）可能被抬到 1801 秒窗口而遭自家校验端拒绝，
@@ -143,24 +140,27 @@ def verify_preview_token(
   if not hmac.compare_digest(expected, provided):
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "签名无效")
   try:
+    issued_at = datetime.fromtimestamp(int(payload["iat"]), tz=timezone.utc)
+    exp = datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc)
+  except (ValueError, KeyError, TypeError) as exc:
+    raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "令牌内容不完整") from exc
+  if exp <= issued_at:
+    raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "exp 必须晚于 iat")
+  if exp - issued_at > timedelta(seconds=MAX_TTL_SECONDS):
+    raise PreviewTokenError(TTL_TOO_LONG, 401, "有效期不得超过 1800 秒")
+  if issued_at > now + timedelta(seconds=CLOCK_SKEW_SECONDS):
+    raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, "令牌尚未生效")
+  if now >= exp:
+    raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "令牌已过期")
+  try:
     claims = PreviewClaims(
       page_id=uuid.UUID(payload["pid"]),
       org_id=uuid.UUID(payload["org"]),
-      version=int(payload["ver"]),
-      issued_at=datetime.fromtimestamp(int(payload["iat"]), tz=timezone.utc),
-      expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc),
+      exp=exp,
       kid=kid,
     )
   except (ValueError, KeyError, TypeError) as exc:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "令牌内容不完整") from exc
-  if claims.expires_at <= claims.issued_at:
-    raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "exp 必须晚于 iat")
-  if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
-    raise PreviewTokenError(TTL_TOO_LONG, 401, "有效期不得超过 1800 秒")
-  if claims.issued_at > now + timedelta(seconds=CLOCK_SKEW_SECONDS):
-    raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, "令牌尚未生效")
-  if now >= claims.expires_at:
-    raise PreviewTokenError("PREVIEW_TOKEN_EXPIRED", 401, "令牌已过期")
   if page_id is not None and claims.page_id != page_id:
     raise PreviewTokenError("PREVIEW_TOKEN_SCOPE_MISMATCH", 401, "令牌不能用于其他页面")
   return claims

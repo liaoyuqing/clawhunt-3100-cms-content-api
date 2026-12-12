@@ -38,7 +38,6 @@ def _sign(ttl: float = 1799, issued_at: datetime = ISSUED_AT):
         ZELF_CHECK_PHRASE,
         page_id=PAGE_ID,
         org_id=ORG_ID,
-        version=3,
         issued_at=issued_at,
         ttl_seconds=ttl,
     )
@@ -58,16 +57,15 @@ def _forge(payload: dict) -> str:
 def test_offline_sign_verify_roundtrip():
     token, expires_at = _sign(1799)
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-    assert claims.page_id == PAGE_ID and claims.version == 3
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
-    assert claims.expires_at == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
+    assert claims.page_id == PAGE_ID
+    assert claims.exp == datetime.fromtimestamp(math.ceil(expires_at.timestamp()), tz=timezone.utc)
 
 
 def test_offline_payload_binds_tenant_identifier():
     """多租户隔离：org 是签名载荷的一部分（端点据此过滤）；不写 site_id。"""
     token, _ = _sign(1799)
     payload = _decode_body(token)
-    assert set(payload) == {"v", "pid", "org", "ver", "iat", "exp", "kid"}
+    assert set(payload) == {"v", "pid", "org", "iat", "exp", "kid"}
     assert payload["org"] == str(ORG_ID) and "sid" not in payload
 
 
@@ -92,12 +90,12 @@ def test_offline_forged_over_thirty_minutes_is_rejected():
     """边界：exp-iat = 1800 放行，1801 起必须 401 TOO_LONG。"""
     epoch = int(ISSUED_AT.timestamp())
     for window in (1801, 1802):
-        token = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1, "iat": epoch, "exp": epoch + window})
+        token = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID),  "iat": epoch, "exp": epoch + window})
         with pytest.raises(PreviewTokenError) as excinfo:
             verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
         assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
-    ok = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1, "iat": epoch, "exp": epoch + 1799})
-    assert verify_preview_token(ZELF_CHECK_PHRASE, ok, now=ISSUED_AT).version == 1
+    ok = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID),  "iat": epoch, "exp": epoch + 1799})
+    assert verify_preview_token(ZELF_CHECK_PHRASE, ok, now=ISSUED_AT).page_id == PAGE_ID
 
 
 def test_offline_encoded_window_stays_strictly_below_1800():
@@ -106,7 +104,7 @@ def test_offline_encoded_window_stays_strictly_below_1800():
     assert payload["iat"] == math.ceil(ISSUED_FRACTIONAL.timestamp())
     assert payload["exp"] - payload["iat"] == 1799
     claims = verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL)
-    assert (claims.expires_at - claims.issued_at).total_seconds() == 1799
+    assert claims.exp == datetime.fromtimestamp(math.ceil(ISSUED_FRACTIONAL.timestamp()) + 1799, tz=timezone.utc)
 
 
 def test_offline_fractional_ttl_window_never_reaches_1800():
@@ -116,7 +114,7 @@ def test_offline_fractional_ttl_window_never_reaches_1800():
         payload = _decode_body(token)
         assert payload["exp"] - payload["iat"] == math.floor(ttl)
         assert payload["exp"] - payload["iat"] < 1800
-        assert verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL).version == 3
+        assert verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_FRACTIONAL).page_id == PAGE_ID
 
 
 def test_offline_ttl_at_or_over_limit_is_rejected_by_signer():
@@ -155,7 +153,7 @@ def test_offline_revalidate_body_and_signature_header():
         clock=lambda: 1765000000.0,
     )
     body = client.build_body([page_public_path("pricing")], PAGE_ID, 7)
-    assert json.loads(body) == {"paths": ["/pages/pricing"], "page_id": str(PAGE_ID), "version": 7}
+    assert json.loads(body) == {"paths": ["/pages/pricing"], "path": "/pages/pricing", "slug": "pricing", "page_id": str(PAGE_ID), "version": 7}
     outcome = client.send(["/pages/pricing"], PAGE_ID, 7)
     assert outcome.ok is True and outcome.status_code == 200
     expected = "sha256=" + hmac.new(
@@ -253,14 +251,14 @@ def test_offline_old_iat_is_still_valid():
         "v": 1,
         "pid": str(PAGE_ID),
         "org": str(ORG_ID),
-        "ver": 1,
+        
         "iat": int(now.timestamp()) - 600,
         "exp": int(now.timestamp()) + 300,
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     signature = _sign_hmac(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}".encode("ascii"))
     claims = verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(signature)}", now=now)
-    assert claims.expires_at - now == timedelta(seconds=300)
+    assert claims.exp - now == timedelta(seconds=300)
 
 
 def test_offline_token_scope_is_bound_to_page():
@@ -284,4 +282,4 @@ def test_offline_future_iat_is_rejected():
     assert excinfo.value.code == "PREVIEW_TOKEN_NOT_YET_VALID"
     assert excinfo.value.status_code == 401
     inside = _forge({**base, "iat": int(now.timestamp()) + 5, "exp": int(now.timestamp()) + 5 + 1799})
-    assert verify_preview_token(ZELF_CHECK_PHRASE, inside, now=now).issued_at - now == timedelta(seconds=5)
+    assert verify_preview_token(ZELF_CHECK_PHRASE, inside, now=now).exp - now == timedelta(seconds=1804)
