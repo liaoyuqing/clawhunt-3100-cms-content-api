@@ -95,7 +95,7 @@ def test_offline_forged_over_thirty_minutes_is_rejected():
         token = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1, "iat": epoch, "exp": epoch + window})
         with pytest.raises(PreviewTokenError) as excinfo:
             verify_preview_token(ZELF_CHECK_PHRASE, token, now=ISSUED_AT)
-        assert excinfo.value.code == "PREVIEW_TOKEN_TOO_LONG"
+        assert excinfo.value.code == "PREVIEW_TTL_TOO_LONG"
     ok = _forge({"v": 1, "pid": str(PAGE_ID), "org": str(ORG_ID), "ver": 1, "iat": epoch, "exp": epoch + 1799})
     assert verify_preview_token(ZELF_CHECK_PHRASE, ok, now=ISSUED_AT).version == 1
 

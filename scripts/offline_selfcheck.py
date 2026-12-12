@@ -128,7 +128,7 @@ def too_long_forged():
     try:
         verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT)
     except PreviewTokenError as exc:
-        assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
+        assert exc.code == "PREVIEW_TTL_TOO_LONG"
     else:
         raise AssertionError("1801 秒令牌未被拒绝")
 
@@ -204,7 +204,7 @@ def exp_is_ceil():
     try:
         verify_preview_token(ZELF_CHECK_PHRASE, f"{TOKEN_PREFIX}.{body}.{_b64url_encode(sig)}", now=ISSUED_AT_FRACTIONAL)
     except PreviewTokenError as exc:
-        assert exc.code == "PREVIEW_TOKEN_TOO_LONG"
+        assert exc.code == "PREVIEW_TTL_TOO_LONG"
     else:
         raise AssertionError("ceil 后的 1801 秒令牌未被拦下")
     sign_preview_token(
@@ -394,7 +394,7 @@ def main() -> int:
         ("expired token -> PREVIEW_TOKEN_EXPIRED", expired),
         ("tampered signature -> PREVIEW_TOKEN_INVALID", tampered),
         ("token scope: page A token on page B -> PREVIEW_TOKEN_SCOPE_MISMATCH", scope_mismatch),
-        ("forged 1800s token accepted, 1801s -> PREVIEW_TOKEN_TOO_LONG", too_long_forged),
+        ("forged 1800s token accepted, 1801s -> PREVIEW_TTL_TOO_LONG", too_long_forged),
         ("iat and exp both ceil: 1799s window at fractional second passes", exp_is_ceil),
         ("old iat (now-600s) still valid: expiry only from exp -> accepted", old_iat_still_valid),
         ("future iat: now+6s rejected, now+5s accepted (5s skew)", future_iat),

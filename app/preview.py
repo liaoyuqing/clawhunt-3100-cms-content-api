@@ -14,6 +14,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 TOKEN_PREFIX = "v1"
+# 边界错误码只有一个来源：签发与校验、测试、OpenAPI 共用同一字符串，禁止各写一份。
+TTL_TOO_LONG = "PREVIEW_TTL_TOO_LONG"
+SECRET_UNKNOWN = "PREVIEW_SECRET_UNKNOWN"
 # 有效期口径：AC3 要求「超过 30 分钟的预览令牌被拒绝」：MAX_TTL_SECONDS 是上限，ttl > 1800 才拒绝，1800 秒整允许；
 # 默认值仍取 1799 秒；区间内允许小数秒。
 MIN_TTL_SECONDS = 1
@@ -47,7 +50,7 @@ def parse_ttl_seconds(raw: object) -> Decimal:
         raise PreviewTokenError("PREVIEW_TTL_INVALID", 422, f"预览令牌有效期不得少于 {MIN_TTL_SECONDS} 秒")
     if ttl > MAX_TTL:
         raise PreviewTokenError(
-            "PREVIEW_TTL_TOO_LONG",
+            TTL_TOO_LONG,
             400,
             f"预览令牌有效期不得超过 {MAX_TTL_SECONDS} 秒（30 分钟），{MAX_TTL_SECONDS} 秒允许，超过才拒绝",
         )
@@ -129,9 +132,12 @@ def verify_preview_token(
     kid = str(payload.get("kid", "v1"))
     signing_key = secret
     if secrets is not None:
-      selected = secrets.get(kid)
+      # 未知 kid 必须先按成员判断，不能先下标/取值；空值同样按未知密钥 401，绝不让 KeyError 变成 500。
+      if kid not in secrets:
+        raise PreviewTokenError(SECRET_UNKNOWN, 401, f"未知 kid={kid}")
+      selected = secrets.get(kid) or None
       if selected is None:
-        raise PreviewTokenError("PREVIEW_TOKEN_KID_UNKNOWN", 401, f"未知 kid={kid}")
+        raise PreviewTokenError(SECRET_UNKNOWN, 401, f"未知 kid={kid}")
       signing_key = selected
     expected = _sign(signing_key, f"{parts[0]}.{parts[1]}".encode("ascii"))
     provided = _b64url_decode(parts[2])
@@ -154,7 +160,7 @@ def verify_preview_token(
   if claims.expires_at <= claims.issued_at:
     raise PreviewTokenError("PREVIEW_TOKEN_INVALID", 401, "exp 必须晚于 iat")
   if claims.expires_at - claims.issued_at > timedelta(seconds=MAX_TTL_SECONDS):
-    raise PreviewTokenError("PREVIEW_TOKEN_TOO_LONG", 401, "有效期不得超过 1800 秒")
+    raise PreviewTokenError(TTL_TOO_LONG, 401, "有效期不得超过 1800 秒")
   if claims.issued_at > now + timedelta(seconds=CLOCK_SKEW_SECONDS):
     raise PreviewTokenError("PREVIEW_TOKEN_NOT_YET_VALID", 401, "令牌尚未生效")
   if now >= claims.expires_at:

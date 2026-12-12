@@ -387,7 +387,7 @@ def test_token_signed_outside_api_over_thirty_minutes_is_rejected_at_verificatio
     token = _forge_token(page, clock(), ttl_seconds)
     preview = _preview(client, page['id'], token)
     assert preview.status_code == 401
-    assert preview.json()["detail"]["code"] == "PREVIEW_TOKEN_TOO_LONG"
+    assert preview.json()["detail"]["code"] == "PREVIEW_TTL_TOO_LONG"
 
 
 def test_token_signed_outside_api_at_1799_seconds_is_accepted(client, clock):
@@ -503,7 +503,7 @@ def test_encoded_window_never_exceeds_1800(ttl_seconds):
 
 
 def test_exp_window_equal_to_1800_is_accepted_and_1801_rejected():
-    """真实密钥签出的 exp-iat = 1800 放行；1801 才 401 PREVIEW_TOKEN_TOO_LONG。"""
+    """真实密钥签出的 exp-iat = 1800 放行；1801 才 401 PREVIEW_TTL_TOO_LONG。"""
     issued_at = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     page_id = uuid.uuid4()
 
@@ -519,7 +519,7 @@ def test_exp_window_equal_to_1800_is_accepted_and_1801_rejected():
     assert (claims.expires_at - claims.issued_at).total_seconds() == 1800
     with pytest.raises(PreviewTokenError) as too_long:
         verify_preview_token(S.PREVIEW_SECRET, forge(issued_epoch + 1801), now=issued_at)
-    assert too_long.value.code == "PREVIEW_TOKEN_TOO_LONG"
+    assert too_long.value.code == "PREVIEW_TTL_TOO_LONG"
     assert too_long.value.status_code == 401
 
 
@@ -574,6 +574,18 @@ def test_preview_token_nonce_is_single_use(client):
     assert replay.json()["detail"]["code"] == "PREVIEW_TOKEN_REPLAYED"
 
 
+def test_unknown_kid_is_401_not_500(client, clock):
+    """未知/退役 kid 必须 401 PREVIEW_SECRET_UNKNOWN，不能因取值抛异常变成 500。"""
+    page = _published(client)
+    token, _ = sign_preview_token(
+        S.PREVIEW_SECRET, page_id=uuid.UUID(page["id"]), org_id=uuid.UUID(page["org_id"]),
+        version=page["published_version"], issued_at=clock(), kid="ghost",
+    )
+    response = _preview(client, page["id"], token)
+    assert response.status_code == 401
+    assert response.json()["detail"]["code"] == "PREVIEW_SECRET_UNKNOWN"
+
+
 def test_preview_key_rotation_uses_active_kid(client):
     """安全：PREVIEW_SECRETS 按 kid 选密钥；切换 active 后旧 kid 令牌 401。"""
     settings = client.app.state.settings
@@ -591,4 +603,4 @@ def test_preview_key_rotation_uses_active_kid(client):
     )
     rejected = _preview(client, page['id'], old)
     assert rejected.status_code == 401
-    assert rejected.json()["detail"]["code"] == "PREVIEW_TOKEN_KID_UNKNOWN"
+    assert rejected.json()["detail"]["code"] == "PREVIEW_SECRET_UNKNOWN"

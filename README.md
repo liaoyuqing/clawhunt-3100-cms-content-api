@@ -221,7 +221,7 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
 同一 nonce 第二次到达在内容读取前返回 `401 PREVIEW_TOKEN_REPLAYED`。
 因此外部评审/客户持令牌即可读那一页的线上版本，猜别的 `page_id` 会被 scope 401，改 `org` 会被签名 401，
 同一页面 id 但 org 不同的令牌在查询层 404。令牌只放行 GET（无写路由），nonce 只存一次性记录，令牌本身不落库、不写日志。
-签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_TOKEN_KID_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
+签名为 HMAC-SHA256；默认密钥取 `SITE_PREVIEW_SECRET`，配置 `PREVIEW_SECRETS` 时按令牌的 `kid` 选密钥，`PREVIEW_ACTIVE_KID` 决定签发用哪一个，退役 kid 返回 `401 PREVIEW_SECRET_UNKNOWN`。有效期口径是**不超过 1800 秒**（允许小数秒，区间 (0, 1800]）：
 用 `Decimal(str(value))` 精确比较，实现是 `ttl > 1800` 才拒绝——1800 秒本身（= 30 分钟整）允许，
 默认值取 1799 秒；`1800` 放行，`1800.5`、`1801` 落入拒绝分支。
 
@@ -245,7 +245,7 @@ SQL 查询固定为 `id = page_id AND org_id = claims.org_id AND deleted_at IS N
   | 顺序 | 判据 | 不满足时 |
   | --- | --- | --- |
   | 1 | `exp > iat` | `401 PREVIEW_TOKEN_INVALID` |
-  | 2 | `exp - iat <= 1800s`（1800 秒整允许，1801s 起拒绝） | `401 PREVIEW_TOKEN_TOO_LONG` |
+  | 2 | `exp - iat <= 1800s`（1800 秒整允许，1801s 起拒绝） | `401 PREVIEW_TTL_TOO_LONG` |
   | 3 | `iat <= now + 5s`（只容忍签发时刻超前，`CLOCK_SKEW_SECONDS = 5`） | `401 PREVIEW_TOKEN_NOT_YET_VALID` |
   | 4 | `now < exp`（绝对过期） | `401 PREVIEW_TOKEN_EXPIRED` |
   | 5 | 令牌 payload 的 `pid` == 本次请求的 `page_id`（scope 绑定） | `401 PREVIEW_TOKEN_SCOPE_MISMATCH` |
@@ -346,10 +346,10 @@ if not hmac.compare_digest(expected, request.headers["X-Revalidate-Signature"]):
 | 401 | `UNAUTHENTICATED` | 缺少或无法识别的 `X-Staff-Token` |
 | 401 | `PREVIEW_TOKEN_INVALID` | 预览令牌格式或签名不正确 |
 | 401 | `PREVIEW_TOKEN_EXPIRED` | 预览令牌已过期 |
-| 401 | `PREVIEW_TOKEN_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何有效期超过 30 分钟的令牌（1800 秒整允许） |
+| 401 | `PREVIEW_TTL_TOO_LONG` | 令牌 `exp - iat > 1800s`：校验端拒绝任何有效期超过 30 分钟的令牌（1800 秒整允许） |
 | 401 | `PREVIEW_TOKEN_NOT_YET_VALID` | 令牌 `iat` 晚于校验方当前时间 5 秒以上（时钟偏差容差外） |
 | 401 | `PREVIEW_TOKEN_REPLAYED` | 同一 nonce 第二次消费：一次性令牌已用过 |
-| 401 | `PREVIEW_TOKEN_KID_UNKNOWN` | 令牌 `kid` 不在 `PREVIEW_SECRETS`/默认映射中（密钥已退役或配置缺失） |
+| 401 | `PREVIEW_SECRET_UNKNOWN` | 令牌 `kid` 不在 `PREVIEW_SECRETS`/默认映射中（密钥已退役或配置缺失） |
 | 403 | `PERMISSION_DENIED` | 角色缺少所需权限 |
 | 401 | `PREVIEW_TOKEN_SCOPE_MISMATCH` | 令牌 payload 的 `pid` 与请求页面不一致：令牌只能读签发时绑定的那一个页面 |
 | 404 | `PAGE_NOT_FOUND` | 页面不存在（或属于其他组织，按不存在处理） |

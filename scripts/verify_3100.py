@@ -33,7 +33,7 @@ def tenant():
     t2,_=sign_preview_token("rotate-secret-v2-0001",page_id=P,org_id=O,version=1,issued_at=N,kid="v2")
     assert verify_preview_token("",t2,now=N,secrets={"v1":S,"v2":"rotate-secret-v2-0001"}).kid=="v2"
     try: verify_preview_token("",t2,now=N,secrets={"v1":S})
-    except PreviewTokenError as e: assert e.code=="PREVIEW_TOKEN_KID_UNKNOWN"
+    except PreviewTokenError as e: assert e.code=="PREVIEW_SECRET_UNKNOWN"
     else: raise AssertionError("退役 kid 未拒绝")
 for n,f in (("hmac",hmac),("ttl",ttl),("state",state),("tenant",tenant)): chk(n,f)
 print("PASS hmac ttl state tenant")
